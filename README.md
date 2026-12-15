@@ -33,7 +33,8 @@ silicon valy buildathon/
 │   ├── __init__.py
 │   ├── main.py                            # Serveur FastAPI, routes API, SSE, badges SVG & mode URL directe
 │   ├── models.py                          # Modèles Pydantic v2 (ScanRequest, ScanReport, Finding, SandboxEvent...)
-│   ├── pipeline.py                        # Orchestrateur asynchrone 6 étapes + SCAN_CACHE en mémoire
+│   ├── pipeline.py                        # Orchestrateur asynchrone 6 étapes + cache borné des rapports
+│   ├── security.py                        # Admission des scans (limites globales & par client), en-têtes HTTP, CSP
 │   ├── github_ingestor.py                 # Parsing d'URL + récupération arbre & fichiers via GitHub REST/Tree API
 │   ├── demo_repos.py                      # 4 dépôts virtuels intégrés (3 malveillants RFC 5737/.invalid + 1 sain)
 │   ├── graph_builder.py                   # Générateur de graphe Mermaid.js (flowchart LR) avec sanitization
@@ -57,6 +58,8 @@ silicon valy buildathon/
 └── tests/
     ├── __init__.py
     ├── test_api.py                        # Tests d'intégration FastAPI (health, demos, scan, SSE, badge, URL directe)
+    ├── test_api_security.py               # Limites de scans, déconnexion, CORS, en-têtes, erreurs, scans partiels
+    ├── test_github_ingestor.py            # Ingestion face à une API GitHub simulée et piégée
     ├── test_dependency_audit.py           # Tests typosquatting & URLs non vérifiées
     ├── test_false_positives.py            # Non-régression sur faux positifs issus de dépôts GitHub réels
     ├── test_graph_and_scoring.py          # Tests graphe Mermaid, scoring et badge SVG
@@ -75,7 +78,14 @@ Lors d'un appel à `run_scan(ScanRequest)`, le pipeline exécute 6 étapes séqu
 1. **Ingestion (`github_ingestor.py` / `demo_repos.py`)**
    - `parse_repo_identifier()` accepte `https://github.com/owner/repo`, `https://gitcyber.dev/owner/repo`, `owner/repo` ou `demo/<slug>`.
    - Si le préfixe est `demo/`, `get_demo_repo()` retourne immédiatement les fichiers virtuels sans réseau.
-   - Sinon, `fetch_repository()` interroge `api.github.com/repos/{owner}/{repo}/git/trees/{branch}?recursive=1`, filtre les binaires/dossiers ignorés (`.git`, `node_modules`, lockfiles, etc.), trie les fichiers par priorité sécurité (`build` > `agent_instruction` > `dependency` > `code` > `config` > `doc`), plafonne à `max_files` (défaut `80`, max `200`, max `150 Ko`/fichier) et télécharge le brut via `raw.githubusercontent.com`.
+   - Sinon, `fetch_repository()` :
+     - valide `owner`, `repo` et la branche selon les règles de nommage GitHub avant qu'ils n'entrent dans une URL (pas de `..`, `?`, `#`, `%`, espaces) ;
+     - lit les métadonnées du dépôt et **refuse les dépôts privés** (ou de visibilité inconnue) sauf `GITCYBER_ALLOW_PRIVATE_REPOS=1` : le `GITHUB_TOKEN` du serveur ne doit pas permettre à un visiteur anonyme de lire un dépôt privé via le rapport ;
+     - **épingle la branche sur un SHA de commit** ; l'arbre et chaque fichier sont lus à ce SHA (rapport : `commit_sha`) ;
+     - écarte les chemins dangereux de l'arbre (`..`, absolus, `\`, caractères de contrôle), filtre binaires et dossiers ignorés, trie par priorité sécurité (`build` > `agent_instruction` > `dependency` > `code` > `config` > `doc`), plafonne à `max_files` (défaut `80`, max `200`) ;
+     - télécharge le brut via `raw.githubusercontent.com` (chemin encodé) en imposant `150 Ko` par fichier **sur les octets reçus** et `6 Mo` au total, et rejette les fichiers binaires ;
+     - transforme toute réponse GitHub inattendue en erreur propre (HTTP 400), avec un délai global de 60 s.
+   - **Couverture** : `ScanReport.coverage` indique combien de fichiers pertinents existaient et combien ont été lus (limite, taille, illisibles, chemins dangereux, arbre tronqué). Un scan partiel est signalé dans le résumé du score, dans l'interface (« PARTIAL ») et sur le badge (« (partial) »).
 
 2. **Couche 1 — Analyse statique (`analyzers/static_ast.py`)**
    - **Python** : visiteur `ast.NodeVisitor` résolvant les alias d'imports (`import subprocess as sp`), concaténations simples et `chr()`, décodant les chaînes Base64/Hex/ROT13 avec ré-analyse AST récursive du code décodé, et construisant le graphe d'imports interne `(src, dst)`. Les sévérités s'adaptent au contexte (code applicatif vs tests/exemples vs `setup.py` racine vs payload décodé).
@@ -106,7 +116,7 @@ Lors d'un appel à `run_scan(ScanRequest)`, le pipeline exécute 6 étapes séqu
 6. **Graphe, Score & Cache (`graph_builder.py`, `scoring.py`, `pipeline.py`)**
    - `compute_score()` soustrait des pénalités plafonnées par couche (`static_penalty <= 45`, `dependency_penalty <= 30`, `semantic_penalty <= 35`, `sandbox_penalty <= 60`) pour produire un score `0–100` et un verdict (`SAFE`, `LOW RISK`, `SUSPICIOUS`, `CRITICAL THREAT`).
    - `build_security_graph()` génère le code Mermaid `flowchart LR`.
-   - Le rapport est stocké dans le dictionnaire en mémoire `SCAN_CACHE`.
+   - Le rapport est stocké dans `SCAN_CACHE`, un cache en mémoire borné (256 entrées, LRU).
 
 ---
 
@@ -116,13 +126,20 @@ Lors d'un appel à `run_scan(ScanRequest)`, le pipeline exécute 6 étapes séqu
 |---|---|
 | `GET /api/health` | Retourne `{"status": "ok", "service": "GitCyber", "version": "2.0.0", "sandbox": {...}}` : politique, disponibilité de Docker, image, runtime et hôte Docker utilisés pour détoner. |
 | `GET /api/demos` | Liste les 4 scénarios démo (`DEMO_SCENARIOS`). |
-| `POST /api/scan` | Lance un scan complet à partir d'un JSON `ScanRequest` (`repo_url`, `enable_sandbox`, `enable_live_registry`, `enable_llm`, `max_files`). |
-| `GET /api/scan/stream` | Flux SSE (`text/event-stream`) émettant `event: progress` puis `event: complete` (ou `event: error`). |
+| `POST /api/scan` | Lance un scan complet à partir d'un JSON `ScanRequest` (`repo_url` ≤ 300 caractères, `enable_sandbox`, `enable_live_registry`, `enable_llm`, `max_files`). `429` (limite du client) ou `503` (serveur plein) avec `Retry-After`. |
+| `GET /api/scan/stream` | Flux SSE (`text/event-stream`) émettant `event: progress` puis `event: complete` (ou `event: error`, y compris pour un refus d'admission). |
 | `GET /api/badge/{owner}/{repo}.svg` | Retourne un badge SVG depuis `SCAN_CACHE` (ou lance un scan pour les démos ; sinon badge `UNSCANNED`). |
 | `GET /` | Sert `frontend/index.html`. |
 | `GET /{owner}/{repo}` | Mode raccourci URL directe (sert `frontend/index.html` qui lance automatiquement le scan de `owner/repo`). |
 
 Documentation OpenAPI interactive disponible sur `/docs` lorsque le serveur tourne.
+
+**Protections de l'API (`backend/security.py`)** :
+- **Admission des scans** : au plus `3` scans actifs et `12` en attente pour tout le serveur, `1` scan à la fois et `12` scans par 10 minutes par client. La place appartient à la tâche de scan, pas à la requête : un client qui se déconnecte ne la libère pas tant que le conteneur tourne.
+- **CORS fermé** par défaut (l'interface est servie par la même origine) ; `GITCYBER_CORS_ORIGINS` pour ouvrir à des origines précises.
+- **En-têtes** : `Content-Security-Policy` (scripts limités à `/static` et aux deux fichiers CDN figés, aucun script inline), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` ; CSP vide pour les badges SVG.
+- **Frontend** : Mermaid figé en `11.17.2` avec contrôle d'intégrité (SRI) et `securityLevel: "strict"` ; Tailwind figé en `3.4.17` (sans SRI : son CDN n'envoie pas d'en-tête CORS). Tout contenu issu du rapport est échappé.
+- **Erreurs** : les erreurs internes ne renvoient qu'un message générique (le détail va dans les logs serveur).
 
 ---
 
@@ -142,6 +159,11 @@ Toutes les variables sont **optionnelles** (le cœur fonctionne hors-ligne sur l
 | `GITCYBER_DOCKER_RUNTIME` | Runtime Docker optionnel, ex. `runsc` pour gVisor (noyau en espace utilisateur entre le conteneur et l'hôte). Non testé ici : si `strace` n'y fonctionne pas, le rapport l'indique (« Kernel Trace Unavailable »). |
 | `DOCKER_HOST` | Démon Docker à utiliser (variable standard du client Docker), ex. `ssh://user@sandbox-vm` pour détoner sur une VM dédiée plutôt que sur la machine qui sert l'API. |
 | `GITCYBER_SKIP_PREWARM` | `1` pour ne pas construire l'image de sandbox au démarrage du serveur. |
+| `GITCYBER_ALLOW_PRIVATE_REPOS` | `1` pour autoriser le scan des dépôts privés accessibles au `GITHUB_TOKEN`. **À n'activer que si l'API n'est pas publique** : tout visiteur pourrait lire ces dépôts via le rapport. |
+| `GITCYBER_MAX_ACTIVE_SCANS` / `GITCYBER_MAX_QUEUED_SCANS` | Scans simultanés et en attente pour tout le serveur (défauts `3` / `12`). |
+| `GITCYBER_CONCURRENT_SCANS_PER_CLIENT` / `GITCYBER_SCANS_PER_CLIENT` / `GITCYBER_SCAN_WINDOW_S` | Par client : scans simultanés (`1`), nombre de scans (`12`) par fenêtre (`600` s). |
+| `GITCYBER_TRUST_PROXY` | `1` derrière un reverse proxy : le client est la dernière entrée de `X-Forwarded-For` (celle ajoutée par le proxy). Sans proxy, laisser vide : l'en-tête serait falsifiable. |
+| `GITCYBER_CORS_ORIGINS` | Origines autorisées à appeler l'API depuis un navigateur, séparées par des virgules (défaut : aucune). |
 
 ---
 

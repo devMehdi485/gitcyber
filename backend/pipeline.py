@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from datetime import datetime, timezone
 import time
 from typing import Awaitable, Callable, Optional
@@ -26,8 +27,23 @@ from backend.scoring import compute_score
 
 ProgressCallback = Optional[Callable[[dict], Awaitable[None]]]
 
-# In-memory cache of most recent reports keyed by repo slug (lowercase) and scan_id
-SCAN_CACHE: dict[str, ScanReport] = {}
+
+
+class _ReportCache(OrderedDict):
+    """Most recent reports, keyed by repo slug (lowercase) and scan_id, bounded (LRU)."""
+
+    def __init__(self, maxsize: int = 256):
+        super().__init__()
+        self.maxsize = maxsize
+
+    def __setitem__(self, key, value) -> None:
+        super().__setitem__(key, value)
+        self.move_to_end(key)
+        while len(self) > self.maxsize:
+            self.popitem(last=False)
+
+
+SCAN_CACHE: _ReportCache = _ReportCache()
 
 _SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 _MAX_UI_FILE_CHARS = 25_000
@@ -83,8 +99,9 @@ async def run_scan(request: ScanRequest, progress_cb: ProgressCallback = None) -
     t0 = time.perf_counter()
 
     await _emit(progress_cb, "ingestion", 15, f"Mapping repository tree for {request.repo_url}...")
-    repo_name, canonical_url, branch, is_demo, files = await fetch_repository(
-        request.repo_url, max_files=request.max_files
+    snapshot = await fetch_repository(request.repo_url, max_files=request.max_files)
+    repo_name, canonical_url, branch, is_demo, files = (
+        snapshot.repo_name, snapshot.canonical_url, snapshot.branch, snapshot.is_demo, snapshot.files
     )
 
     await _emit(progress_cb, "static_ast", 35, f"Running recursive AST & obfuscation scan across {len(files)} files...")
@@ -124,6 +141,23 @@ async def run_scan(request: ScanRequest, progress_cb: ProgressCallback = None) -
 
     file_summaries = _build_file_summaries(files, all_findings)
     score = compute_score(all_findings, dependencies, sandbox_events)
+    cov = snapshot.coverage
+    if not cov.complete:
+        reasons = []
+        if cov.skipped_by_limit:
+            reasons.append(f"{cov.skipped_by_limit} beyond the {request.max_files}-file limit")
+        if cov.skipped_oversize:
+            reasons.append(f"{cov.skipped_oversize} too large")
+        if cov.skipped_unreadable:
+            reasons.append(f"{cov.skipped_unreadable} unreadable")
+        if cov.skipped_unsafe_path:
+            reasons.append(f"{cov.skipped_unsafe_path} with unsafe paths")
+        if cov.tree_truncated:
+            reasons.append("GitHub returned only part of the file tree")
+        score.summary += (
+            f" PARTIAL SCAN: {cov.fetched_files} of {cov.eligible_files} security-relevant files analyzed"
+            f" ({'; '.join(reasons)}). Unread files may hide threats."
+        )
     mermaid_code = build_security_graph(
         repo_name=repo_name,
         files=file_summaries,
@@ -151,10 +185,12 @@ async def run_scan(request: ScanRequest, progress_cb: ProgressCallback = None) -
         repo_name=repo_name,
         repo_url=canonical_url,
         branch=branch,
+        commit_sha=snapshot.commit_sha,
         is_demo=is_demo,
         scanned_at=datetime.now(timezone.utc).isoformat(),
         duration_ms=duration_ms,
         files_scanned=len(files),
+        coverage=snapshot.coverage,
         score=score,
         findings=all_findings,
         dependencies=dependencies,

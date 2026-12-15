@@ -126,11 +126,24 @@ class ScoreBreakdown(BaseModel):
 class ScanRequest(BaseModel):
     """Incoming scan request payload."""
 
-    repo_url: str
+    repo_url: str = Field(min_length=1, max_length=300)
     enable_sandbox: bool = True
     enable_live_registry: bool = False
     enable_llm: bool = True
     max_files: int = Field(default=80, ge=1, le=200)
+
+
+class ScanCoverage(BaseModel):
+    """How much of the repository the scan actually read."""
+
+    eligible_files: int = 0  # security-relevant files in the tree
+    fetched_files: int = 0
+    skipped_by_limit: int = 0  # beyond the request's max_files
+    skipped_oversize: int = 0  # larger than the per-file cap
+    skipped_unreadable: int = 0  # binary, fetch error, or total size budget exhausted
+    skipped_unsafe_path: int = 0  # tree paths that could escape the repository
+    tree_truncated: bool = False  # GitHub returned only part of the tree
+    complete: bool = True
 
 
 class ScanReport(BaseModel):
@@ -140,10 +153,12 @@ class ScanReport(BaseModel):
     repo_name: str
     repo_url: str
     branch: str
+    commit_sha: Optional[str] = None
     is_demo: bool
     scanned_at: str
     duration_ms: int
     files_scanned: int
+    coverage: ScanCoverage = Field(default_factory=ScanCoverage)
     score: ScoreBreakdown
     findings: list[Finding] = Field(default_factory=list)
     dependencies: list[DependencyItem] = Field(default_factory=list)

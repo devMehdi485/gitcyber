@@ -40,7 +40,9 @@ if (window.mermaid) {
   window.mermaid.initialize({
     startOnLoad: false,
     theme: "dark",
-    securityLevel: "loose",
+    // "strict": labels are sanitized and click callbacks disabled (defense in depth; the
+    // server already strips markup from every label).
+    securityLevel: "strict",
     flowchart: { curve: "basis", htmlLabels: true },
   });
 }
@@ -277,8 +279,16 @@ function renderReport(report) {
   pill.textContent = verdict;
 
   document.getElementById("repo-title").textContent = report.repo_name;
-  document.getElementById("repo-meta").textContent = `${report.files_scanned} files • branch:${report.branch} • ${report.duration_ms}ms`;
-  document.getElementById("score-summary").textContent = report.score.summary;
+  const cov = report.coverage || { complete: true };
+  const commit = report.commit_sha ? ` @${report.commit_sha.slice(0, 7)}` : "";
+  const filesText = cov.complete
+    ? `${report.files_scanned} files`
+    : `${cov.fetched_files}/${cov.eligible_files} files (PARTIAL)`;
+  document.getElementById("repo-meta").textContent = `${filesText} • branch:${report.branch}${commit} • ${report.duration_ms}ms`;
+  const summaryEl = document.getElementById("score-summary");
+  summaryEl.textContent = report.score.summary;
+  summaryEl.classList.toggle("text-amber-300", !cov.complete);
+  summaryEl.classList.toggle("text-slate-300", !!cov.complete);
 
   document.getElementById("kpi-static").textContent = `-${report.score.static_penalty}`;
   document.getElementById("kpi-deps").textContent = `-${report.score.dependency_penalty}`;

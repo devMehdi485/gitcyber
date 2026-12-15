@@ -28,7 +28,7 @@ Construire une vraie batterie de tests de sécurité qui ne valide pas seulement
 - **Tests de non-régression sur dépôts sains variés** :
   - Automatiser (via fixtures locales ou snapshots figés) le scan d'un corpus diversifié de projets open-source légitimes (Python, Node, Go, Rust, Skills IA) pour vérifier l'absence de régression sur les faux positifs sans dépendre d'appels réseau live.
 - **Tests avec mocks complets pour les chemins non couverts** :
-  - Mocker `api.github.com` / `raw.githubusercontent.com` (erreurs 403/404, troncature tree, chemins malveillants `../`, encodages invalides).
+  - ~~Mocker `api.github.com` / `raw.githubusercontent.com`~~ : fait (`tests/test_github_ingestor.py`).
   - Mocker PyPI/npm (`enable_live_registry=True`) et l'API LLM (`_optional_llm_audit`).
 - **Tests Frontend & Sécurité Web (XSS)** :
   - Ajouter des tests Playwright vérifiant le rendu réel du DOM et de Mermaid.js avec des noms de fichiers, snippets et payloads contenant `<script>`, `onerror=`, guillemets et syntaxe Mermaid cassante.
@@ -54,6 +54,6 @@ Construire une vraie batterie de tests de sécurité qui ne valide pas seulement
 ## 4. Architecture, robustesse et mise en production
 
 - **Persistance & File asynchrone** : remplacer `SCAN_CACHE` en mémoire par SQLite/PostgreSQL + file de tâches (Redis/ARQ/Celery) avec ID de scan persistant et expiration/quota.
-- **Visibilité de complétude du scan** : signaler explicitement dans `ScanReport` si l'arbre GitHub a été tronqué (`truncated=True`) ou si le dépôt dépasse `max_files`, afin de ne jamais afficher un `100 SAFE` trompeur sur un scan partiel.
-- **Sécurité de l'API GitCyber** : ajouter rate limiting par IP, validation stricte des entrées, limitation des scans concurrents (prévention DoS sur le serveur), et retrait des CDN externes (`tailwindcss`, `mermaid`) au profit d'assets bundlés localement avec politique CSP.
+- ~~**Visibilité de complétude du scan**~~ : fait (`ScanReport.coverage`, mention « PARTIAL » dans le résumé, l'interface et le badge).
+- **Sécurité de l'API GitCyber** : *fait* pour la limitation des scans (globale et par client), la validation des entrées, le refus des dépôts privés, la CSP et les en-têtes, le CORS fermé. Restent : servir Tailwind et Mermaid depuis `/static` (Tailwind compilé par sa CLI) pour retirer les CDN de la CSP, une limite de débit partagée entre plusieurs instances (Redis), et des tests DOM automatisés (Playwright).
 - **Écosystème Phase 2/3** : GitHub App commentant les Pull Requests, CLI autonome pour pre-check agent (`gitcyber check <url>`), et cache par hash de commit (`SHA`) pour éviter de re-détoner un commit déjà audité.

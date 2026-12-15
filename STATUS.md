@@ -11,11 +11,11 @@ Ce document décrit **factuellement** où en est le code aujourd'hui, ce qui a �
 ## 1. Inventaire exact de ce qui est implémenté aujourd'hui
 
 ### Backend (`backend/`)
-- **Serveur & API (`backend/main.py`)** : FastAPI fonctionnel avec routes `/api/health`, `/api/demos`, `/api/scan`, `/api/scan/stream` (SSE), `/api/badge/{owner}/{repo}.svg`, `/docs`, `/` et catch-all `/{owner}/{repo}`.
-- **Persistance / Cache (`backend/pipeline.py`)** : aucun stockage disque/BDD. `SCAN_CACHE` est un `dict` Python en mémoire vive non borné, réinitialisé à chaque redémarrage du serveur.
+- **Serveur & API (`backend/main.py`, `backend/security.py`)** : FastAPI fonctionnel avec routes `/api/health`, `/api/demos`, `/api/scan`, `/api/scan/stream` (SSE), `/api/badge/{owner}/{repo}.svg`, `/docs`, `/` et catch-all `/{owner}/{repo}`. Admission des scans (`ScanGate` : 3 actifs + 12 en attente au total, 1 simultané et 12 par 10 min par client, place liée à la tâche et non à la requête), CORS fermé par défaut, CSP et en-têtes de sécurité, messages d'erreur génériques.
+- **Persistance / Cache (`backend/pipeline.py`)** : aucun stockage disque/BDD. `SCAN_CACHE` est un cache en mémoire borné (256 entrées, LRU), réinitialisé à chaque redémarrage du serveur.
 - **Ingestion (`backend/github_ingestor.py`, `backend/demo_repos.py`)** :
   - 4 dépôts virtuels intégrés (`demo/trojan-base64-exfil`, `demo/agent-skill-hijack`, `demo/supply-chain-backdoor`, `demo/clean-fastapi-starter`) avec cibles réseau factices RFC 5737 (`198.51.100.x`) et `.invalid`.
-  - Ingestion GitHub via `api.github.com` + `raw.githubusercontent.com`, filtrée à `max_files=80` (max `200`) et `150 Ko`/fichier.
+  - Ingestion GitHub via `api.github.com` + `raw.githubusercontent.com` : noms validés avant toute URL, dépôts privés refusés par défaut (`GITCYBER_ALLOW_PRIVATE_REPOS`), branche épinglée sur un SHA de commit, chemins dangereux écartés, `150 Ko`/fichier et `6 Mo` au total imposés sur les octets reçus, `max_files=80` (max `200`), réponses inattendues converties en erreurs propres. `ScanReport.coverage` mesure la part du dépôt lue ; un scan partiel est signalé (résumé, interface, badge).
 - **Couche 1 — Analyse statique (`backend/analyzers/static_ast.py`)** :
   - Python : `ast.NodeVisitor` détectant appels système/réseau/désérialisation, résolvant des concaténations simples et `chr()`, décodant Base64/Hex/ROT13 et ré-analysant le code Python décodé.
   - JS/TS, `package.json`, Shell, `Makefile`, `Dockerfile`, `.github/workflows/*.yml` : détection par expressions régulières ligne par ligne et parsing JSON des `scripts` npm.
@@ -47,11 +47,13 @@ Ce document décrit **factuellement** où en est le code aujourd'hui, ce qui a �
 ## 2. Vérifications réellement exécutées à ce stade
 
 ### A. Suite `pytest` (`python -m pytest -v`)
-**Résultat observé après la dernière modification :** `52 passed in 100.66s` (Python 3.13.1, Windows, Docker disponible ; la durée varie de 60 à 210 s selon la charge de Docker Desktop). Sans Docker (client absent du `PATH`) : `29 passed, 23 skipped`.
+**Résultat observé après la dernière modification :** `92 passed in 79.39s` (Python 3.13.1, Windows, Docker disponible ; la durée varie de 60 à 210 s selon la charge de Docker Desktop). Sans Docker (client absent du `PATH`) : `69 passed, 23 skipped`.
 
 | Fichier de test | Nb de tests | Ce qui est testé |
 |---|---:|---|
 | `tests/test_api.py` | 3 | `GET /api/health`, `GET /api/demos`, `POST /api/scan` sur les 4 démos, stream SSE sur 1 démo, badge SVG, HTML `/` et `/demo/trojan-base64-exfil` via `TestClient`. |
+| `tests/test_api_security.py` | 11 | Limites par client et globales (`429`/`503`, `Retry-After`), fenêtre de débit, **déconnexion qui ne libère pas la place** tant que le scan tourne, refus aussi sur le flux SSE, entrées invalides (`422`/`400`), erreurs internes non divulguées, CORS fermé, CSP sans `unsafe-inline` pour les scripts, CSP des badges, cache borné, scan partiel signalé (résumé, `coverage`, badge), page limitée aux scripts figés avec SRI. |
+| `tests/test_github_ingestor.py` | 29 | API GitHub simulée (`httpx.MockTransport`) : identifiants piégés (`..`, `?`, `#`, `%2F`, hôte voisin) refusés avant toute URL ; dépôt privé ou de visibilité inconnue refusé ; lecture au SHA épinglé, `#` encodé ; chemins `../`, absolus, `\`, `//`, contrôle écartés et comptés ; taille imposée sur les octets reçus, fichiers binaires rejetés ; arbre tronqué et limite `max_files` reportés ; JSON illisible ou inattendu, SHA forgé, branche par défaut piégée, `full_name` invalide, `403` de quota, `429`, `404`, `422`, `500` → erreurs propres. |
 | `tests/test_dependency_audit.py` | 1 | Détection de 4 typosquats synthétiques (`reqeusts`, `colourama`, `numppy`, `axois`) et 1 URL `git+http://` (`enable_live_registry=False`). |
 | `tests/test_false_positives.py` | 6 | Non-régression sur 5 extraits synthétiques inspirés des faux positifs trouvés sur les repos trending (Figma `.env`, badge `shields.io` + `.claude/settings.json`, `process.env` JS + commentaire `eval` + `sha256sum`, `numba`/`httpx2`/`qs`/`cypress`, `os.getenv("OPENAI_API_KEY")` + `platform.win32_ver()`, ce dernier détoné sur les backends `local` et `docker`). |
 | `tests/test_graph_and_scoring.py` | 2 | Sanitization de caractères spéciaux Mermaid dans un cas unitaire, calcul de score propre vs menace, rendu SVG badge. |
@@ -131,18 +133,18 @@ Les **52 tests actuels passent**. Ceux de la sandbox sont désormais adversariau
 2. **Absence de tests adversariaux (évasion & sécurité)** :
    - *Sandbox : traité* (voir `tests/test_sandbox_detonator.py`). Il manque encore des tests d'évasion par `ctypes` appelant directement `libc` (vu comme `NATIVE_CODE`, non testé de bout en bout) et par binaires statiques.
    - Aucun test adversarial sur l'analyse statique et sémantique (obfuscation, encodages, langues).
-   - Aucun test contre la traversée de chemin sur l'API ou sur `demo_repos` / `github_ingestor` avec des réponses GitHub API malformées/piégées (mock HTTP manquant).
+   - *Ingestion et API : traité* (`tests/test_github_ingestor.py`, `tests/test_api_security.py`). Reste : aucun test automatisé du DOM (Playwright) ; l'absence d'exécution de contenu piégé dans l'interface a été vérifiée une fois à la main dans un navigateur (rapport forgé injecté dans `renderReport`).
 3. **Absence de corpus réaliste indépendant** :
    - Le benchmark sur les 10 dépôts trending n'a vérifié que les faux positifs (taux de faux positifs), **pas** la sensibilité sur de vrais malwares open-source neutralisés (taux de faux négatifs / rappel).
    - Aucun test réel pour `enable_live_registry=True` (mock PyPI/npm), ni pour `_optional_llm_audit` (mock LLM), ni pour le frontend JS (Playwright / tests DOM / XSS sur des noms de fichiers ou payloads piégés).
 4. **Limites de couverture de code** :
-   - Des dépôts dépassant `max_files=80` (ou `max_files=50` lors du benchmark) ne sont inspectés que partiellement ; les menaces enfouies au-delà du quota de fichiers sont ignorées silencieusement sans avertissement clair à l'utilisateur.
+   - Des dépôts dépassant `max_files=80` ne sont inspectés que partiellement ; *ce n'est plus silencieux* : `coverage` et la mention « PARTIAL SCAN » le signalent, mais le score ne tient pas compte des fichiers non lus.
    - Le scoring actuel (`scoring.py`) additionne des pénalités fixes qui peuvent produire `SAFE` même si un fichier contient un appel critique isolé dans une catégorie particulière, ou à l'inverse exiger un ajustement calibré sur un vrai dataset étiqueté.
 
 ---
 
 ## 4. État opérationnel & hygiène du workspace
 
-- `python -m pytest -v` passe à `52/52` avec Docker (`29 passed, 23 skipped` sans Docker). L'image `gitcyber-sandbox:<hash>` est construite au premier démarrage (~1 min).
+- `python -m pytest -v` passe à `92/92` avec Docker (`69 passed, 23 skipped` sans Docker). L'image `gitcyber-sandbox:<hash>` est construite au premier démarrage (~1 min).
 - Un serveur Uvicorn local a été lancé pendant la session précédente sur `127.0.0.1:8000` (à arrêter/relancer selon votre environnement).
 - Les données cachées des 10 dépôts trending utilisés pour mesurer les faux positifs ont été enregistrées hors du code source dans le dossier scratch de la session (`C:\Users\Yassine\.gemini\antigravity\brain\28c9a0d7-093c-4366-9d4f-68b9d5fa1e5f\scratch\trending_repos.json`) et ne polluent pas le dépôt projet.

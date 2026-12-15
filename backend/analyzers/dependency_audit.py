@@ -249,12 +249,20 @@ def _parse_package_json(rf: RepoFile) -> list[DependencyItem]:
     return items
 
 
+# Registry naming rules; anything else is never placed in a registry URL.
+_PYPI_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,200}[A-Za-z0-9])?$")
+_NPM_NAME_RE = re.compile(r"^(?:@[a-z0-9~-][a-z0-9._~-]*/)?[a-z0-9~-][a-z0-9._~-]{0,213}$")
+
+
 async def _verify_registry(items: list[DependencyItem]) -> None:
     timeout = httpx.Timeout(3.0, connect=2.0)
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
             async def _check_one(item: DependencyItem) -> None:
                 if item.version_spec.startswith(("@", "http://", "https://", "git+")):
+                    return
+                name_re = _PYPI_NAME_RE if item.ecosystem == "pypi" else _NPM_NAME_RE
+                if not name_re.match(item.name):
                     return
                 url = (
                     f"https://pypi.org/pypi/{item.name}/json"

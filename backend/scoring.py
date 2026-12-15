@@ -87,7 +87,7 @@ def compute_score(
     )
 
 
-def render_badge_svg(repo_name: str, score: int, verdict: str) -> str:
+def render_badge_svg(repo_name: str, score: int, verdict: str, partial: bool = False) -> str:
     """Render a shields.io-style SVG security badge for embedding in README.md."""
     if verdict == "SAFE":
         color = "#10b981"
@@ -99,7 +99,7 @@ def render_badge_svg(repo_name: str, score: int, verdict: str) -> str:
         color = "#ef4444"
 
     left_text = "GitCyber"
-    right_text = escape(f"{score}/100 {verdict}")
+    right_text = escape(f"{score}/100 {verdict}" + (" (partial)" if partial else ""))
     left_width = 74
     right_width = max(110, len(right_text) * 7 + 18)
     total_width = left_width + right_width
