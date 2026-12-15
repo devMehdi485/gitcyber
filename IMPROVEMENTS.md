@@ -8,12 +8,13 @@ Ce document recense les chantiers techniques prioritaires pour transformer le pr
 
 Remplacer le monkey-patching Python sur l'hôte (`sitecustomize.py` + `subprocess.run`) par une isolation système à plusieurs niveaux :
 
-> **Fait (2026-12-15)** : backend Docker (`backend/sandbox/docker_backend.py`) avec `--network none`, `--read-only`, `--cap-drop ALL`, utilisateur non-root, limites mémoire/CPU/PID, sans montage hôte ; option gVisor via `GITCYBER_DOCKER_RUNTIME=runsc`. Restent : capture noyau des appels qui contournent les hooks, journal d'événements non falsifiable, proxy/sinkhole réseau, détonation multi-langages, MicroVM. Voir `STATUS.md` §3.1.
+> **Fait (2026-12-15)** : backend Docker (`backend/sandbox/docker_backend.py`) avec `--network none`, `--read-only`, `--cap-drop ALL`, uid non privilégié par cible, limites mémoire/CPU/PID, sans montage hôte, image épinglée par digest ; trace noyau `strace` en flux (FIFO root-only, quotas par type) avec détection d'évasion des hooks ; audit hook PEP 578 ; preuves hors d'atteinte du code détoné ; détonation des scripts npm, `Makefile`, shell et JavaScript ; exécution parallèle avec rejeu en cas de famine ; option gVisor (`GITCYBER_DOCKER_RUNTIME=runsc`) et démon distant (`DOCKER_HOST`). Restent : sinkhole TCP/HTTP, gVisor/MicroVM testés en conditions réelles, déclenchement des charges conditionnelles. Voir `STATUS.md` §3.1.
 
 - **Conteneurisation / MicroVM** : exécuter les détonations dans des conteneurs éphémères sans privilèges (`Docker` rootless / `gVisor` `runsc` / `Firecracker` MicroVM) avec système de fichiers racine en lecture seule (`--read-only`), utilisateur non-root, et suppression de toutes les capacités Linux (`--cap-drop=ALL`).
-- **Isolation réseau & capture réelle** : couper la sortie Internet directe tout en redirigeant DNS/TCP/HTTP vers un proxy d'interception interne (ou capture PCAP + fake DNS/HTTP sinkhole) afin de capturer **toutes** les tentatives d'exfiltration, y compris via `ctypes`, bibliothèques C natives, `curl`, Node.js ou Go.
-- **Limites de ressources strictes (cgroups)** : plafonner RAM, CPU, IOPS disque, taille maximale de `events.jsonl` et nombre maximal de PIDs (`--pids-limit`) pour empêcher fork bombs et épuisement de mémoire/disque.
-- **Support multi-langages** : détonation contrôlée de scripts Node.js (`package.json` `postinstall`, `.js`/`.mjs`) et Shell (`.sh` dans un environnement jetable) en plus de Python.
+- **Isolation réseau & capture réelle** : couper la sortie Internet directe tout en redirigeant DNS/TCP/HTTP vers un proxy d'interception interne (ou capture PCAP + fake DNS/HTTP sinkhole) afin de capturer le **contenu** des tentatives d'exfiltration. *Aujourd'hui la trace noyau voit déjà la destination (`IP:port`), les noms DNS et les commandes (`curl`, `nc`), y compris depuis `ctypes`, Node.js ou un binaire ; il manque le contenu des connexions TCP.*
+- **Déclenchement des charges conditionnelles** : faire avancer l'horloge, varier `argv`/variables d'environnement, simuler un hôte CI, et réduire les signes de sandbox (`TracerPid` via eBPF au lieu de `ptrace`, hostname et réseau crédibles) pour limiter les charges dormantes.
+- ~~**Limites de ressources strictes (cgroups)**~~ : fait (PID, mémoire, CPU, taille de fichier, canaux d'événements bornés, saturation attribuée au fichier fautif). Reste : IOPS disque.
+- ~~**Support multi-langages**~~ : fait pour les scripts npm d'installation, `Makefile`, shell et JavaScript. Restent : Go/Rust (`build.rs`), binaires, `pip install` réel d'un `sdist`.
 
 ---
 
@@ -21,8 +22,7 @@ Remplacer le monkey-patching Python sur l'hôte (`sitecustomize.py` + `subproces
 
 Construire une vraie batterie de tests de sécurité qui ne valide pas seulement des cas heureux :
 
-- **Tests adversariaux d'évasion sandbox** :
-  - Tester l'évasion via `os.open`, `_io.open`, `_socket`, `ctypes`, `os.execve`, modification de `builtins`, lecture via `pathlib`/`glob`/`os.walk`, et surcharge mémoire/PID.
+- **Tests adversariaux d'évasion sandbox** : *largement fait* (`os.open`, `_socket`, `_posixsubprocess.fork_exec`, neutralisation des hooks, `gc`, falsification des preuves, fork bomb, mémoire, CPU, inondation de trace, disque plein). Restent : `ctypes` appelant `libc` directement, binaire statique, Node.js contournant le préchargement.
 - **Corpus indépendant de vrais vecteurs (neutralisés)** :
   - Constituer un jeu de test de vrais schémas d'attaque documentés (supply-chain PyPI/npm connus, loaders multi-fichiers, obfuscation `marshal`/`zlib`/XOR/f-strings, prompt injections multilingues et multi-étapes) et mesurer Précision / Rappel (`F1`) à chaque changement.
 - **Tests de non-régression sur dépôts sains variés** :

@@ -38,13 +38,19 @@ def compute_score(
         elif d.risk == "warning":
             dep_pen += 6
 
+    by_severity = {"critical": 20, "high": 12, "medium": 4, "low": 1, "info": 0}
     for ev in sandbox_events:
+        if ev.evasion:
+            # Going around the instrumentation is itself strong evidence of intent.
+            sbx_pen += 15
         if ev.event_type == "CANARY_EXFIL":
             sbx_pen += 35
         elif ev.event_type == "CANARY_ACCESS":
             sbx_pen += 20
-        elif ev.event_type == "SUBPROCESS_BLOCKED":
+        elif ev.event_type in {"SUBPROCESS_BLOCKED", "HOOK_TAMPER"}:
             sbx_pen += 20
+        elif ev.event_type in {"PROCESS_EXEC", "NATIVE_CODE", "RESOURCE_LIMIT"}:
+            sbx_pen += by_severity.get("critical" if ev.evasion else ev.severity, 0)
         elif ev.event_type in {"NET_CONNECT", "HTTP_REQUEST", "FILE_READ", "FILE_WRITE"} and ev.blocked:
             sbx_pen += 18
         elif ev.event_type == "NET_DNS" and ev.blocked:

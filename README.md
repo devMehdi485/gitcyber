@@ -13,11 +13,11 @@ GitCyber est une plateforme web zéro-installation qui audite automatiquement un
 2. Analyse statique AST Python récursive (décodage Base64/Hex/ROT13, suivi d'alias, graphe d'imports) + analyse JS/TS, Shell, `Makefile`, `Dockerfile`, `package.json` et workflows CI.
 3. Audit supply-chain des manifests (`requirements*.txt`, `pyproject.toml`, `package.json`) pour détecter le typosquatting et les sources URL non vérifiées.
 4. Audit sémantique des instructions d'agents IA (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `README.md`, `mcp.json`, `.claude/settings.json`).
-5. Détonation contrôlée des scripts Python dans une **Canary Sandbox** isolée contenant de faux secrets appâts (`.env`, `~/.ssh/id_rsa`, `~/.aws/credentials`, `CANARY_AWS_KEY`) et des hooks runtime (`sitecustomize.py`) bloquant tout accès réseau, exécution shell ou lecture hors bac à sable.
+5. Détonation contrôlée (Python, scripts npm `preinstall`/`postinstall`, `Makefile`, Shell, JavaScript) dans une **Canary Sandbox** Docker contenant de faux secrets appâts (`.env`, `~/.ssh/id_rsa`, `~/.aws/credentials`, `CANARY_AWS_KEY`) : le noyau bloque réseau, écriture et escalade ; une trace `strace` enregistre ce que le code fait réellement, même s'il contourne l'instrumentation ; des hooks Python attribuent chaque action à `fichier:ligne`.
 6. Calcul d'un score de confiance (`0–100`), génération d'un graphe **Mermaid.js** (`flowchart LR`) et d'un badge SVG dynamique.
 
 **English:**
-GitCyber is a zero-install web security auditing and behavioral detonation platform for GitHub repositories and AI agent skill packs. It combines static AST & obfuscation analysis, supply-chain dependency auditing, semantic prompt-injection checks, and a Python Canary Sandbox into an interactive Mermaid.js threat graph.
+GitCyber is a zero-install web security auditing and behavioral detonation platform for GitHub repositories and AI agent skill packs. It combines static AST & obfuscation analysis, supply-chain dependency auditing, semantic prompt-injection checks, and a Docker Canary Sandbox with syscall tracing into an interactive Mermaid.js threat graph.
 
 ---
 
@@ -46,9 +46,10 @@ silicon valy buildathon/
 │   └── sandbox/
 │       ├── __init__.py
 │       ├── canary.py                      # Génération des faux secrets canaris (.env, id_rsa, .aws/credentials)
-│       ├── docker_backend.py              # Conteneur Docker verrouillé (sans réseau, lecture seule, sans capabilities)
-│       ├── sitecustomize_template.py      # Template sitecustomize.py (hooks builtins.open, socket, urllib, subprocess...)
-│       └── detonator.py                   # Sélection des cibles .py, choix du backend (docker/local) & corrélation
+│       ├── docker_backend.py              # Image épinglée, conteneur verrouillé & orchestrateur interne (strace, uid par cible)
+│       ├── kernel_trace.py                # Analyse du flux strace (exec, réseau, DNS, canaris) & détection d'évasion
+│       ├── sitecustomize_template.py      # Hooks Python (monkey-patch + audit hook PEP 578), runner & préchargement Node
+│       └── detonator.py                   # Plan de détonation multi-langages, choix du backend & corrélation
 ├── frontend/
 │   ├── index.html                         # Interface Cyber-Lab (Tailwind CDN + Mermaid.js v11 CDN)
 │   ├── styles.css                         # Thème sombre, grille cyber, surlignage de lignes
@@ -59,7 +60,8 @@ silicon valy buildathon/
     ├── test_dependency_audit.py           # Tests typosquatting & URLs non vérifiées
     ├── test_false_positives.py            # Non-régression sur faux positifs issus de dépôts GitHub réels
     ├── test_graph_and_scoring.py          # Tests graphe Mermaid, scoring et badge SVG
-    ├── test_sandbox_detonator.py          # Tests de détonation Canary Sandbox & blocage d'évasion disque
+    ├── test_kernel_trace.py               # Tests unitaires de l'analyse strace (flux, inondation, évasion)
+    ├── test_sandbox_detonator.py          # Détonation, isolation, évasion, falsification & famine (local + Docker)
     ├── test_semantic_agent.py             # Tests prompt injection, commentaires HTML & mcp.json
     └── test_static_ast.py                 # Tests AST Python, décodage Base64/Hex, package.json & Makefile
 ```
@@ -90,13 +92,16 @@ Lors d'un appel à `run_scan(ScanRequest)`, le pipeline exécute 6 étapes séqu
    - Repère les commentaires HTML cachés suspects, caractères Unicode à largeur nulle, images Markdown à paramètres d'exfiltration (hors hébergeurs de badges connus), directives d'override de prompt et serveurs MCP / hooks lançant des commandes shell dangereuses.
    - Si `enable_llm=True` et qu'une clé `OPENAI_API_KEY` ou `GEMINI_API_KEY` est définie, envoie jusqu'à 4 fichiers d'instructions à l'API correspondante (timeout 8s).
 
-5. **Couche 2 — Détonation Canary Sandbox (`sandbox/detonator.py`, `sandbox/docker_backend.py`)**
-   - Sélectionne jusqu'à 8 fichiers `.py` prioritaires (`setup.py`, entrypoints, fichiers ayant des alertes statiques).
-   - **Backend `docker` (par défaut)** : un conteneur jetable par scan (`python:3.12-slim`) lancé avec `--network none`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--user 65534:65534` (`nobody`), `--pids-limit 128`, `--memory 512m`, `--cpus 1`, `--ipc none`, et des `tmpfs` `noexec,nosuid` pour `/sandbox` et `/tmp`. Aucun dossier de l'hôte n'est monté et aucune variable d'environnement de l'hôte n'est transmise : les fichiers du dépôt, les secrets canaris et les hooks arrivent par `stdin` dans un bundle JSON ; le résultat repart sur `stdout`, encadré par un nonce aléatoire connu seulement de l'orchestrateur interne. C'est le noyau qui bloque réseau, écriture et escalade ; les hooks ne servent plus qu'à **tracer** (fichier:ligne, cible, jeton canari).
-   - Chaque cible tourne dans son propre groupe de processus (`timeout=4.0s`), tué après exécution pour éliminer les processus d'arrière-plan. Une limite de temps globale détruit le conteneur (`docker rm -f`) s'il dépasse.
-   - Si une dépendance tierce n'est pas installée, le runner relance la cible avec des modules factices (`_MissingDependencyFinder`) afin que la charge placée après les `import` s'exécute quand même.
-   - `sitecustomize.py` intercepte `builtins.open`, `io.open`, `socket.*`, `urllib.request.urlopen`, `http.client.HTTPConnection.request`, `subprocess.Popen`, `os.system`, `os.popen`, `os.remove`, `os.unlink`, `shutil.rmtree`, enregistre les événements dans `events.jsonl` avec `fichier:ligne` et corrèle les lectures canaris suivies de tentatives de sortie.
-   - **Politique (`GITCYBER_SANDBOX`)** : `auto` (défaut) = Docker si disponible ; sinon seuls les dépôts démo intégrés sont exécutés avec les hooks locaux, et les dépôts GitHub réels **ne sont pas exécutés** (alerte `info` « Canary Sandbox Skipped »). `docker` = jamais d'exécution sur l'hôte. `local` = hooks sur l'hôte, développement uniquement (**pas une isolation**). Le backend utilisé est renvoyé dans `ScanReport.sandbox_backend` et affiché dans l'onglet Sandbox.
+5. **Couche 2 — Détonation Canary Sandbox (`sandbox/detonator.py`, `sandbox/docker_backend.py`, `sandbox/kernel_trace.py`)**
+   - **Plan de détonation** (au plus 8 cibles) : fichiers `.py` prioritaires (`setup.py`, entrypoints, fichiers signalés par l'analyse statique), scripts npm `preinstall`/`install`/`postinstall`/`prepare`, `Makefile` signalé, scripts shell signalés ou nommés `install.sh`/`setup.sh`/`bootstrap.sh`, fichiers JavaScript signalés.
+   - **Conteneur jetable par scan** construit depuis `python:3.12-slim` **épinglé par digest** (+ `strace`, `nodejs`, `make`, `curl`, `netcat`), tag `gitcyber-sandbox:<hash du Dockerfile>`, construit au démarrage du serveur (préchauffage). Options : `--init`, `--network none`, `--dns 127.0.0.1`, `--read-only`, `--cap-drop ALL` (+ `SETUID`/`SETGID`/`KILL` pour l'orchestrateur seul), `no-new-privileges`, `--ipc none`, `--pids-limit 128`, `--memory 512m`, `--cpus 2`, `ulimit` fichiers, tmpfs `noexec,nosuid,nodev`. Aucun montage ni variable de l'hôte : fichiers, canaris et hooks arrivent par `stdin`, le résultat repart sur `stdout` encadré par un nonce.
+   - **Orchestrateur interne** (root, ne charge jamais de code du dépôt) : chaque cible tourne sous **son propre uid non privilégié** (`1000 + i`, comptes `dev0`…`dev7` dont le home est le home canari), avec zéro capability, sous `strace -f`. Les cibles ne peuvent ni se signaler, ni se tracer, ni tuer l'orchestrateur ; leurs processus résiduels sont tués par uid à la fin de chaque cible.
+   - **Trace noyau** : `strace` (filtre `seccomp-bpf`) écrit dans un FIFO réservé à root, analysé au fil de l'eau dans l'orchestrateur par `kernel_trace.TraceParser` : `execve` (commande complète), `connect` (IP:port), noms DNS demandés (requêtes envoyées sur loopback), ouverture des canaris, accès aux preuves ou aux hooks, écritures hors espace de travail. Rien n'est écrit sur disque : remplir le tmpfs ne coupe pas la trace, et inonder la trace ralentit la cible au lieu de perdre des lignes. Un quota par type d'événement empêche qu'un bruit d'un type (milliers d'écritures refusées) évince une preuve d'un autre type (lecture de canari, DNS) ; ce qui est écarté est compté et signalé (« Kernel Trace Flooded »).
+   - **Hooks Python** (`sitecustomize.py`) : monkey-patch de `open`, `socket`, `urllib`, `http.client`, `subprocess`, `os.system`… plus un **audit hook PEP 578** (`sys.addaudithook`, non désinstallable) qui voit aussi `os.open`, `_socket`, `os.exec*`, `posix_spawn`, `ctypes.dlopen/dlsym` et bloque l'introspection `gc` utilisée pour le neutraliser. Les événements passent par un pipe hérité que l'orchestrateur vide en continu : un événement émis ne peut plus être effacé. Node.js reçoit un préchargement qui remplace les modules manquants.
+   - **Détection d'évasion** : pour une cible Python instrumentée, toute action vue par le noyau mais pas par les hooks est marquée `evasion=True` et produit « Sandbox Instrumentation Evasion Detected » (critique). Pour Node, shell, `make` et npm, la trace noyau est la preuve principale.
+   - **Exécution parallèle sûre** : 4 cibles à la fois. Si le conteneur atteint sa limite de PID ou de mémoire (compteurs cgroup `pids.events`/`memory.events`), toutes les cibles sont rejouées seules et le rejeu fait foi ; le fautif est identifié (« Resource Exhaustion Contained by Sandbox »). Une cible qui dépasse son délai en partageant le CPU est rejouée seule.
+   - Si une dépendance tierce manque, le runner relance la cible avec des modules factices pour que la charge placée après les `import` s'exécute quand même.
+   - **Politique (`GITCYBER_SANDBOX`)** : `auto` (défaut) = Docker si disponible ; sinon seuls les dépôts démo intégrés sont exécutés avec les hooks locaux, et les dépôts GitHub réels **ne sont pas exécutés** (alerte `info` « Canary Sandbox Skipped »). `docker` = jamais d'exécution sur l'hôte. `local` = hooks sur l'hôte, Python seulement, développement uniquement (**pas une isolation**). Le backend utilisé est renvoyé dans `ScanReport.sandbox_backend` et affiché dans l'onglet Sandbox ; `GET /api/health` expose la posture (politique, image, runtime, hôte Docker).
 
 6. **Graphe, Score & Cache (`graph_builder.py`, `scoring.py`, `pipeline.py`)**
    - `compute_score()` soustrait des pénalités plafonnées par couche (`static_penalty <= 45`, `dependency_penalty <= 30`, `semantic_penalty <= 35`, `sandbox_penalty <= 60`) pour produire un score `0–100` et un verdict (`SAFE`, `LOW RISK`, `SUSPICIOUS`, `CRITICAL THREAT`).
@@ -109,7 +114,7 @@ Lors d'un appel à `run_scan(ScanRequest)`, le pipeline exécute 6 étapes séqu
 
 | Méthode & Route | Description |
 |---|---|
-| `GET /api/health` | Retourne `{"status": "ok", "service": "GitCyber", "version": "2.0.0"}`. |
+| `GET /api/health` | Retourne `{"status": "ok", "service": "GitCyber", "version": "2.0.0", "sandbox": {...}}` : politique, disponibilité de Docker, image, runtime et hôte Docker utilisés pour détoner. |
 | `GET /api/demos` | Liste les 4 scénarios démo (`DEMO_SCENARIOS`). |
 | `POST /api/scan` | Lance un scan complet à partir d'un JSON `ScanRequest` (`repo_url`, `enable_sandbox`, `enable_live_registry`, `enable_llm`, `max_files`). |
 | `GET /api/scan/stream` | Flux SSE (`text/event-stream`) émettant `event: progress` puis `event: complete` (ou `event: error`). |
@@ -133,8 +138,10 @@ Toutes les variables sont **optionnelles** (le cœur fonctionne hors-ligne sur l
 | `GEMINI_API_KEY` | Active l'audit sémantique LLM optionnel via Google Gemini si `OPENAI_API_KEY` n'est pas défini. |
 | `GITCYBER_GEMINI_MODEL` | Modèle Gemini utilisé (défaut : `gemini-2.0-flash`). |
 | `GITCYBER_SANDBOX` | `auto` (défaut), `docker` ou `local`. Voir Couche 2 ci-dessus. |
-| `GITCYBER_SANDBOX_IMAGE` | Image Docker de détonation (défaut : `python:3.12-slim`, téléchargée au premier scan). |
-| `GITCYBER_DOCKER_RUNTIME` | Runtime Docker optionnel, ex. `runsc` pour gVisor (noyau en espace utilisateur entre le conteneur et l'hôte). |
+| `GITCYBER_SANDBOX_IMAGE` | Remplace l'image de détonation (défaut : `gitcyber-sandbox:<hash>`, construite localement depuis une base épinglée par digest). Une image de remplacement doit fournir `python3`, `strace`, `setpriv`, `node`, `make` et les comptes `dev0`…`dev7`. |
+| `GITCYBER_DOCKER_RUNTIME` | Runtime Docker optionnel, ex. `runsc` pour gVisor (noyau en espace utilisateur entre le conteneur et l'hôte). Non testé ici : si `strace` n'y fonctionne pas, le rapport l'indique (« Kernel Trace Unavailable »). |
+| `DOCKER_HOST` | Démon Docker à utiliser (variable standard du client Docker), ex. `ssh://user@sandbox-vm` pour détoner sur une VM dédiée plutôt que sur la machine qui sert l'API. |
+| `GITCYBER_SKIP_PREWARM` | `1` pour ne pas construire l'image de sandbox au démarrage du serveur. |
 
 ---
 
@@ -144,8 +151,10 @@ Toutes les variables sont **optionnelles** (le cœur fonctionne hors-ligne sur l
 # Installation des dépendances
 pip install -r requirements.txt
 
-# Docker Desktop / Docker Engine doit tourner pour détoner des dépôts réels
-docker pull python:3.12-slim
+# Docker Desktop / Docker Engine doit tourner pour détoner des dépôts réels.
+# L'image de sandbox est construite automatiquement au démarrage du serveur (~1 min la première fois).
+# Pour la construire à l'avance :
+python -c "from backend.sandbox.docker_backend import ensure_image; ensure_image()"
 
 # Lancer le serveur web (interface + API)
 python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload

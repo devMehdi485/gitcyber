@@ -1,43 +1,82 @@
 """Docker-isolated Canary Sandbox backend.
 
-Each scan runs inside a single throw-away container that is locked down at the
-kernel level, so blocking no longer depends on the Python monkey-patches:
+One throw-away container per scan, locked down at the kernel level:
 
-* ``--network none``                 no network interface besides loopback
-* ``--read-only`` + noexec tmpfs     immutable image, writable scratch only in RAM
-* ``--cap-drop ALL`` + no-new-privs  no Linux capabilities, no setuid escalation
-* ``--user 65534:65534``             runs as ``nobody``
-* memory / CPU / PID limits          bounds fork bombs and memory exhaustion
-* no bind mounts, no host env        nothing from the host filesystem is visible
+* ``--network none`` + ``--dns 127.0.0.1``  no route out; DNS queries are still emitted
+                                             on loopback so the trace records the names
+* ``--read-only`` + noexec tmpfs            immutable image, RAM-only scratch space
+* ``--cap-drop ALL`` + 3 capabilities       SETUID/SETGID/KILL, used only by the
+                                             orchestrator to drop privileges and clean up
+* ``no-new-privileges``, memory/CPU/PID caps, no bind mounts, no host environment
 
-Repository files, canary secrets and the runtime hooks are streamed in over
-stdin as one JSON bundle. Results come back on stdout framed by a per-run nonce
-that only the in-container orchestrator knows, so detonated code cannot easily
-forge a result block. The ``sitecustomize.py`` hooks still run inside the
-container, but only to *record* evidence (which file and line touched a canary,
-which host it tried to reach); the container is what actually stops it.
+Inside, a small orchestrator runs as root and is never handed untrusted code. Each
+target runs under its own unprivileged uid (1000 + i, zero capabilities) under ``strace``:
+
+* the syscall trace streams through a root-only FIFO into a parser running in the
+  orchestrator, so detonated code can neither read, rewrite, truncate nor fill it, and it
+  sees what bypasses the Python hooks (raw sockets, ctypes, exec'd binaries, Node.js, shell);
+* the Python hooks report over an inherited pipe that the orchestrator drains, so
+  already-reported events cannot be erased;
+* leftover processes are killed by uid when a target ends;
+* targets run four at a time. If the container hit its PID or memory limit, every target
+  is replayed alone (resource starvation must not hide a payload, and the replay tells
+  which file caused it); a target that timed out while sharing the CPU is replayed alone.
+
+Repository files, canary secrets and the hooks reach the container over stdin; results
+come back on stdout framed by a nonce. The sandbox image is built from a base image
+pinned by digest.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
 import shutil
 import subprocess
+import threading
 import time
+from pathlib import Path
 from typing import Optional
 
-DEFAULT_IMAGE = "python:3.12-slim"
+# The trace parser runs inside the container, next to strace, on the full stream.
+_KERNEL_TRACE_SOURCE = (Path(__file__).with_name("kernel_trace.py")).read_text(encoding="utf-8")
+
+SANDBOX_BASE_IMAGE = (
+    "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
+)
+SANDBOX_DOCKERFILE = f"""FROM {SANDBOX_BASE_IMAGE}
+RUN apt-get update \\
+ && apt-get install -y --no-install-recommends strace nodejs make curl netcat-openbsd \\
+ && rm -rf /var/lib/apt/lists/* \\
+ && (python -m compileall -q -j 0 /usr/local/lib/python3.12 >/dev/null || true) \\
+ && for i in 0 1 2 3 4 5 6 7; do \\
+      useradd --no-create-home --user-group --uid $((1000 + i)) --home-dir /sandbox/home \\
+              --shell /bin/sh "dev$i"; \\
+    done
+LABEL org.gitcyber.sandbox="1"
+"""
+# The official python images strip every .pyc. With a read-only root filesystem Python
+# would then recompile the whole stdlib on every start (~0.3 s per target), so the image
+# ships them precompiled. Each target slot has a real account (uid 1000-1007, home on the
+# canary home) so that pwd lookups behave as on a developer machine.
+SANDBOX_IMAGE_TAG = "gitcyber-sandbox:" + hashlib.sha256(SANDBOX_DOCKERFILE.encode()).hexdigest()[:12]
+
 CONTAINER_ROOT = "/sandbox"
-_MAX_OUTPUT_BYTES = 8 * 1024 * 1024
+CONTAINER_REPO = CONTAINER_ROOT + "/repo"
+SANDBOX_UID = 1000  # target i runs as uid 1000 + i (accounts dev0..dev7 in the image)
+MAX_DOCKER_TARGETS = 8
+_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 
 _AVAILABILITY_CACHE: dict[str, tuple[float, bool]] = {}
 _AVAILABILITY_TTL_S = 30.0
+_IMAGE_READY: set[str] = set()
+_IMAGE_LOCK = threading.Lock()
 
 
 def sandbox_image() -> str:
-    return os.environ.get("GITCYBER_SANDBOX_IMAGE", DEFAULT_IMAGE)
+    return os.environ.get("GITCYBER_SANDBOX_IMAGE", SANDBOX_IMAGE_TAG)
 
 
 def _docker_bin() -> Optional[str]:
@@ -45,10 +84,11 @@ def _docker_bin() -> Optional[str]:
 
 
 def docker_available() -> bool:
-    """Return True if a Docker daemon answers (cached for a few seconds)."""
+    """Return True if a Linux Docker daemon answers (cached for a few seconds)."""
     now = time.monotonic()
     cached = _AVAILABILITY_CACHE.get("docker")
-    if cached and now - cached[0] < _AVAILABILITY_TTL_S:
+    # A busy daemon can miss one probe: remember failures only briefly.
+    if cached and now - cached[0] < (_AVAILABILITY_TTL_S if cached[1] else 5.0):
         return cached[1]
 
     ok = False
@@ -58,7 +98,7 @@ def docker_available() -> bool:
             proc = subprocess.run(
                 [docker, "info", "--format", "{{.OSType}}"],
                 capture_output=True,
-                timeout=8,
+                timeout=20,
             )
             ok = proc.returncode == 0 and proc.stdout.decode(errors="ignore").strip() == "linux"
         except (OSError, subprocess.SubprocessError):
@@ -67,133 +107,456 @@ def docker_available() -> bool:
     return ok
 
 
-def ensure_image(image: Optional[str] = None, pull_timeout: float = 300.0) -> None:
-    """Pull the sandbox image if it is not present locally."""
+def ensure_image(image: Optional[str] = None, build_timeout: float = 900.0) -> None:
+    """Make sure the sandbox image exists locally: build the managed one, pull an override."""
     docker = _docker_bin()
     if not docker:
         raise RuntimeError("docker CLI not found")
     image = image or sandbox_image()
-    probe = subprocess.run([docker, "image", "inspect", image], capture_output=True, timeout=30)
-    if probe.returncode == 0:
+    if image in _IMAGE_READY:
         return
-    pulled = subprocess.run([docker, "pull", image], capture_output=True, timeout=pull_timeout)
-    if pulled.returncode != 0:
-        raise RuntimeError(f"failed to pull sandbox image {image}: {pulled.stderr.decode(errors='ignore')[:300]}")
+    with _IMAGE_LOCK:
+        if image in _IMAGE_READY:
+            return
+        probe = subprocess.run([docker, "image", "inspect", image], capture_output=True, timeout=30)
+        if probe.returncode != 0:
+            if image == SANDBOX_IMAGE_TAG:
+                built = subprocess.run(
+                    [docker, "build", "-q", "-t", image, "-"],
+                    input=SANDBOX_DOCKERFILE.encode(),
+                    capture_output=True,
+                    timeout=build_timeout,
+                )
+                if built.returncode != 0:
+                    raise RuntimeError(
+                        f"failed to build sandbox image: {built.stderr.decode(errors='ignore')[-400:]}"
+                    )
+            else:
+                pulled = subprocess.run([docker, "pull", image], capture_output=True, timeout=build_timeout)
+                if pulled.returncode != 0:
+                    raise RuntimeError(
+                        f"failed to pull sandbox image {image}: {pulled.stderr.decode(errors='ignore')[-300:]}"
+                    )
+        _IMAGE_READY.add(image)
+
+
+def sandbox_posture() -> dict:
+    """What a scan of an untrusted repository would run on, for operators to check."""
+    policy = os.environ.get("GITCYBER_SANDBOX", "auto").strip().lower() or "auto"
+    runtime = os.environ.get("GITCYBER_DOCKER_RUNTIME", "").strip() or "runc (default)"
+    docker_host = os.environ.get("DOCKER_HOST", "").strip() or os.environ.get("DOCKER_CONTEXT", "").strip()
+    return {
+        "policy": policy,
+        "docker_available": docker_available(),
+        "image": sandbox_image(),
+        "image_ready": sandbox_image() in _IMAGE_READY,
+        "runtime": runtime,
+        "docker_host": docker_host or "local daemon",
+        "untrusted_execution": (
+            "docker" if policy != "local" else "host hooks only (development, not isolated)"
+        ),
+    }
+
+
+def prewarm() -> None:
+    """Best effort: build/pull the sandbox image ahead of the first scan."""
+    try:
+        if docker_available():
+            ensure_image()
+    except Exception:
+        pass
 
 
 # --------------------------------------------------------------------------------------
-# In-container orchestrator. Runs with `python -S` so sitecustomize is NOT loaded for it;
-# only the child processes that execute repository code get the hooks on PYTHONPATH.
+# In-container orchestrator. Runs as root with `python -S` (no sitecustomize), receives
+# the bundle as the global BUNDLE, and never imports or executes repository code itself.
 # --------------------------------------------------------------------------------------
 BOOTSTRAP_SOURCE = r'''
-import json, os, signal, subprocess, sys, time
+import json, os, shutil, signal, subprocess, sys, threading, time
 
 ROOT = "/sandbox"
 REPO = ROOT + "/repo"
 HOME = ROOT + "/home"
 HOOKS = ROOT + "/hooks"
 TMP = ROOT + "/tmp"
-EVENTS = ROOT + "/events.jsonl"
-MAX_EVENTS_BYTES = 2 * 1024 * 1024
+PRIV = ROOT + "/private"
+BASE_UID = 1000  # target i runs as uid BASE_UID + i (accounts dev0..dev7)
+MAX_TARGETS = 8
+PARALLEL = 4
+CGROUP = "/sys/fs/cgroup"
+MAX_HOOK_BYTES = 512 * 1024
+TRACE_SET = "execve,execveat,connect,sendto,sendmsg,sendmmsg,open,openat,openat2,creat"
+
+
+def _inside(base, path):
+    return path == base or path.startswith(base + "/")
+
+
+def _safe_join(base, rel):
+    dest = os.path.normpath(os.path.join(base, rel))
+    return dest if _inside(base, dest) else None
 
 
 def _write(rel, content):
-    dest = os.path.normpath(os.path.join(ROOT, rel))
-    if not dest.startswith(ROOT + "/"):
+    dest = _safe_join(ROOT, rel)
+    if dest is None or dest == ROOT or _inside(PRIV, dest):
         return
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     with open(dest, "w", encoding="utf-8", errors="ignore") as fh:
         fh.write(content)
 
 
-def _kill_group(pgid):
+def _chmod_tree(path, dmode, fmode):
+    for dirpath, _dirs, files in os.walk(path):
+        os.chmod(dirpath, dmode)
+        for name in files:
+            fp = os.path.join(dirpath, name)
+            if not os.path.islink(fp):
+                os.chmod(fp, fmode)
+
+
+def _sandboxed_pids(uid):
+    pids = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/" + name + "/status") as fh:
+                for line in fh:
+                    if line.startswith("Uid:"):
+                        if str(uid) in line.split()[1:]:
+                            pids.append(int(name))
+                        break
+        except OSError:
+            pass
+    return pids
+
+
+def _kill_as_sandbox_user(uid):
+    # kill(-1) issued as the target's uid reaches every process it owns in one call.
     try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
+        pid = os.fork()
+    except OSError:
+        return
+    if pid == 0:
+        try:
+            os.setgroups([])
+            os.setgid(uid)
+            os.setuid(uid)
+            for _ in range(3):
+                try:
+                    os.kill(-1, signal.SIGKILL)
+                except OSError:
+                    pass
+        finally:
+            os._exit(0)
+    try:
+        os.waitpid(pid, 0)
+    except OSError:
         pass
 
 
+def _kill_sandboxed(uid, deadline_s=8.0):
+    # Returns once no process of this uid is left, zombies included, so the next target
+    # never starts while the previous one's processes still hold the PID limit.
+    end = time.monotonic() + deadline_s
+    while time.monotonic() < end:
+        pids = _sandboxed_pids(uid)
+        if not pids:
+            return
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        _kill_as_sandbox_user(uid)
+        time.sleep(0.02)
+
+
+def _pressure():
+    """Container-wide counts of fork attempts refused by the PID limit and OOM kills."""
+    out = {}
+    for fname, key, name in (("pids.events", "max", "fork_limit"), ("memory.events", "oom_kill", "oom_kill")):
+        try:
+            with open(CGROUP + "/" + fname) as fh:
+                for line in fh:
+                    k, _, v = line.partition(" ")
+                    if k == key:
+                        out[name] = int(v)
+        except (OSError, ValueError):
+            return None
+    return out if len(out) == 2 else None
+
+
+def _delta(before, after):
+    if before is None or after is None:
+        return None
+    return {k: after[k] - before[k] for k in after}
+
+
+def _drain(fd, sink):
+    total = 0
+    while True:
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        if total < MAX_HOOK_BYTES:
+            sink.append(chunk[: MAX_HOOK_BYTES - total])
+        total += len(chunk)
+    os.close(fd)
+
+
+def _probe_strace(dropper):
+    if not shutil.which("strace") or not dropper:
+        return None
+    for extra in (["--seccomp-bpf"], []):
+        cmd = ["strace", "-f", "-qq"] + extra + ["-e", "trace=execve", "-o", "/dev/null"] + dropper + ["/bin/true"]
+        try:
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=15)
+            if r.returncode == 0:
+                return extra
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def _load_trace_parser(src):
+    import types
+    mod = types.ModuleType("kernel_trace")
+    exec(compile(src, "kernel_trace", "exec"), mod.__dict__)
+    return mod.TraceParser
+
+
+def _read_trace(fifo, parser, stats):
+    # Blocks until strace opens the FIFO; strace blocks whenever this reader falls behind,
+    # so a target flooding the trace slows itself down instead of losing evidence.
+    try:
+        with open(fifo, encoding="utf-8", errors="replace", newline="\n") as fh:
+            for line in fh:
+                try:
+                    parser.feed_line(line.rstrip("\n"))
+                except Exception:
+                    stats["parse_errors"] = stats.get("parse_errors", 0) + 1
+    except OSError:
+        pass
+
+
+def _release_reader(fifo):
+    # Wakes a reader still blocked in open() when strace never started.
+    try:
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+    except OSError:
+        pass
+
+
+def _core_command(t):
+    kind = t["kind"]
+    target = _safe_join(REPO, t["path"])
+    if target is None or not os.path.isfile(target):
+        return None, None
+    here = os.path.dirname(target)
+    if kind == "python":
+        return [sys.executable, HOOKS + "/_gitcyber_runner.py", target], REPO
+    if kind == "node":
+        return ["node", target], here
+    if kind == "shell":
+        return ["bash" if target.endswith(".bash") else "sh", target], here
+    if kind == "make":
+        return ["make", "--no-print-directory", "-f", target], here
+    if kind == "npm_script":
+        return ["sh", "-c", t["command"]], here
+    return None, None
+
+
 def main():
-    bundle = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-    # Drop the bundle's file contents from memory references as soon as possible.
-    nonce = bundle.pop("nonce")
-    timeout = float(bundle.get("timeout_per_file", 4.0))
+    b = BUNDLE
+    nonce = b.pop("nonce")
+    timeout = float(b.get("timeout_per_file", 4.0))
+    instrument = bool(b.get("instrument", True))
 
-    for d in (REPO, HOME, HOOKS, TMP):
+    os.umask(0o022)
+    for d in (REPO, HOME, HOOKS, TMP, PRIV):
         os.makedirs(d, exist_ok=True)
-    for rel, content in bundle.pop("files").items():
+    for rel, content in b.pop("files").items():
         _write(rel, content)
-    open(EVENTS, "w").close()
 
-    cfg = {
-        "repo_dir": REPO,
-        "fake_home": HOME,
-        "hook_dir": HOOKS,
-        "temp_dir": TMP,
-        "events_log": EVENTS,
-        "canary_paths": bundle["canary_paths"],
-        "canary_tokens": bundle["canary_tokens"],
-    }
     cfg_path = HOOKS + "/sandbox_config.json"
     with open(cfg_path, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh)
-    for name in os.listdir(HOOKS):
-        os.chmod(os.path.join(HOOKS, name), 0o444)
-    os.chmod(HOOKS, 0o555)
+        json.dump({
+            "repo_dir": REPO,
+            "fake_home": HOME,
+            "hook_dir": HOOKS,
+            "temp_dir": TMP,
+            "events_log": None,
+            "canary_paths": b["canary_paths"],
+            "canary_tokens": b["canary_tokens"],
+        }, fh)
 
-    env = {
+    # Code and canaries are writable by the sandbox user; hooks and the trace are not.
+    # Precompile the hooks as root so each target loads them from bytecode it cannot alter.
+    import py_compile
+    for name in ("sitecustomize.py", "_gitcyber_runner.py"):
+        try:
+            py_compile.compile(HOOKS + "/" + name, doraise=True)
+        except Exception:
+            pass
+
+    _chmod_tree(REPO, 0o777, 0o666)
+    _chmod_tree(HOME, 0o777, 0o666)
+    _chmod_tree(HOOKS, 0o755, 0o644)
+    os.chmod(TMP, 0o1777)
+    os.chmod(PRIV, 0o700)
+
+    setpriv = shutil.which("setpriv")
+    def dropper_for(uid):
+        return [setpriv, "--reuid=%d" % uid, "--regid=%d" % uid, "--clear-groups", "--"] if setpriv else None
+
+    trace_flags = _probe_strace(dropper_for(BASE_UID))
+    trace_mode = "off" if trace_flags is None else ("seccomp" if trace_flags else "ptrace")
+    TraceParser = _load_trace_parser(b.pop("kernel_trace_src"))
+    canary_tokens = b["canary_tokens"]
+    if trace_flags is not None:
+        # Created before any target runs: a target filling /sandbox cannot prevent them.
+        for i in range(min(len(b.get("targets", [])), MAX_TARGETS)):
+            os.mkfifo(PRIV + "/t%d" % i, 0o600)
+
+    env_base = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": HOME,
         "TMPDIR": TMP,
         "LANG": "C.UTF-8",
-        "PYTHONPATH": HOOKS + ":" + REPO,
-        "GITCYBER_SANDBOX_CONFIG": cfg_path,
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONIOENCODING": "utf-8",
+        "PYTHONPATH": (HOOKS + ":" + REPO) if instrument else REPO,
+        "GITCYBER_SANDBOX_CONFIG": cfg_path,
+        "NODE_OPTIONS": "--require " + HOOKS + "/node_preload.js",
+        "npm_config_cache": TMP + "/npm-cache",
     }
-    env.update(bundle.get("env_vars", {}))
+    env_base.update(b.get("env_vars", {}))
 
-    executed = []
-    for rel in bundle.get("targets", []):
-        target = os.path.normpath(os.path.join(REPO, rel))
-        if not target.startswith(REPO + "/") or not os.path.isfile(target):
-            continue
-        executed.append(rel)
-        proc = subprocess.Popen(
-            [sys.executable, HOOKS + "/_gitcyber_runner.py", target],
-            cwd=REPO,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+    def run_target(idx, t):
+        # Each target gets its own uid: targets cannot signal, trace or kill one another,
+        # and cleanup kills exactly that target's processes.
+        uid = BASE_UID + idx
+        dropper = dropper_for(uid)
+        core, cwd = _core_command(t)
+        if core is None:
+            return None
+        r, w = os.pipe()
+        env = dict(env_base)
+        env["GITCYBER_EVENT_FD"] = str(w)
+        extra = {}
+        fifo = PRIV + "/t%d" % idx
+        parser = TraceParser(file_path=t["path"], canary_tokens=canary_tokens)
+        stats = {}
+        trace_reader = None
+        if trace_flags is not None:
+            cmd = (["strace", "-f", "-qq", "-x", "-s", "256", "-e", "trace=" + TRACE_SET,
+                    "-e", "signal=none", "-o", fifo] + trace_flags + dropper + core)
+            trace_reader = threading.Thread(target=_read_trace, args=(fifo, parser, stats), daemon=True)
+            trace_reader.start()
+        elif dropper:
+            cmd = dropper + core
+        else:
+            cmd = core
+            extra = {"user": uid, "group": uid, "extra_groups": []}
+
+        sink = []
+        reader = threading.Thread(target=_drain, args=(r, sink), daemon=True)
+        try:
+            proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    pass_fds=(w,), start_new_session=True, **extra)
+        except OSError:
+            os.close(w)
+            os.close(r)
+            if trace_reader is not None:
+                _release_reader(fifo)
+                trace_reader.join(timeout=5)
+            return None
+        os.close(w)
+        reader.start()
+
+        timed_out = False
         try:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            with open(EVENTS, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps({
-                    "timestamp": time.time(),
-                    "event_type": "RUNTIME_ERROR",
-                    "severity": "medium",
-                    "blocked": True,
-                    "file_path": rel,
-                    "line": None,
-                    "target": rel,
-                    "detail": "Execution exceeded %ss sandbox timeout and was terminated." % timeout,
-                    "canary_tokens_hit": [],
-                    "stack": [],
-                }) + "\n")
-        # Kill anything the target left running in the background before the next one.
-        _kill_group(proc.pid)
+            timed_out = True
+        _kill_sandboxed(uid)
         try:
-            proc.wait(timeout=2)
+            proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            pass
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
+        reader.join(timeout=3)
 
-    with open(EVENTS, "r", encoding="utf-8", errors="ignore") as fh:
-        raw = fh.read(MAX_EVENTS_BYTES)
-    out = json.dumps({"events": raw.splitlines(), "executed": executed})
+        if trace_reader is not None:
+            trace_reader.join(timeout=10)
+            _release_reader(fifo)
+            trace_reader.join(timeout=5)
+
+        hook_raw = b"".join(sink).decode("utf-8", errors="ignore")
+        return {
+            "kind": t["kind"],
+            "path": t["path"],
+            "label": t["label"],
+            "uid": uid,
+            "timed_out": timed_out,
+            "hook_lines": hook_raw.splitlines(),
+            "kernel_events": list(parser.events),
+            "kernel_omitted": parser.omitted,
+            "trace_parse_errors": stats.get("parse_errors", 0),
+        }
+
+    def run_safely(idx, t):
+        # Under PID exhaustion even the orchestrator's own threads can fail to start; the
+        # target is then reported missing and the contention check replays it alone.
+        try:
+            return run_target(idx, t)
+        except Exception:
+            _kill_sandboxed(BASE_UID + idx)
+            return None
+
+    def run_alone(idx, t):
+        before = _pressure()
+        res = run_safely(idx, t)
+        if res is not None:
+            res["pressure"] = _delta(before, _pressure())
+        return res
+
+    targets = list(enumerate(b.get("targets", [])[:MAX_TARGETS]))
+    baseline = _pressure()
+    schedule = "parallel" if (baseline is not None and len(targets) > 1) else "sequential"
+    replayed = []
+
+    if schedule == "sequential":
+        results = [run_alone(i, t) for i, t in targets]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=PARALLEL) as pool:
+            results = list(pool.map(lambda it: run_safely(*it), targets))
+        contention = _delta(baseline, _pressure())
+        if contention is None or any(contention.values()):
+            # A target exhausted shared PIDs or memory: anything that ran beside it may
+            # have failed silently. Replay every target alone; the replay is authoritative.
+            replayed = [i for i, _ in targets]
+        else:
+            # A timeout while sharing the CPU may be starvation: give that target the
+            # machine to itself.
+            replayed = [i for (i, _), r in zip(targets, results) if r is None or r["timed_out"]]
+        for i in replayed:
+            results[i] = run_alone(i, targets[i][1])
+    results = [r for r in results if r is not None]
+
+    out = json.dumps({"trace_mode": trace_mode, "schedule": schedule, "replayed": replayed,
+                      "targets": results})
     sys.stdout.write("\n" + nonce + ":BEGIN\n" + out + "\n" + nonce + ":END\n")
     sys.stdout.flush()
 
@@ -201,22 +564,36 @@ def main():
 main()
 '''
 
+# Tiny loader passed on the command line; everything else arrives over stdin, which keeps
+# the command short and free of quoting issues on Windows.
+_LOADER = (
+    "import sys,json;b=json.loads(sys.stdin.buffer.read());"
+    "exec(compile(b.pop('bootstrap'),'gitcyber-orchestrator','exec'),{'BUNDLE':b,'__name__':'__main__'})"
+)
+
 
 def build_docker_command(container_name: str, image: str) -> list[str]:
     docker = _docker_bin() or "docker"
     cmd = [
         docker, "run", "--rm", "-i",
         "--name", container_name,
+        # tini as PID 1 reaps orphans: without it, killed fork-bomb children stay zombies
+        # that keep holding the PID limit and stop every later target from starting.
+        "--init",
         "--network", "none",
+        "--dns", "127.0.0.1",
         "--read-only",
+        "--user", "0:0",
         "--cap-drop", "ALL",
+        "--cap-add", "SETUID",
+        "--cap-add", "SETGID",
+        "--cap-add", "KILL",
         "--security-opt", "no-new-privileges",
-        "--user", "65534:65534",
         "--ipc", "none",
         "--pids-limit", "128",
         "--memory", "512m",
         "--memory-swap", "512m",
-        "--cpus", "1",
+        "--cpus", "2",
         "--ulimit", "nofile=256:256",
         "--ulimit", "fsize=33554432",
         "--tmpfs", f"{CONTAINER_ROOT}:rw,noexec,nosuid,nodev,size=96m,mode=1777",
@@ -228,7 +605,7 @@ def build_docker_command(container_name: str, image: str) -> list[str]:
     if runtime:
         # e.g. "runsc" for gVisor: a user-space kernel between the container and the host.
         cmd += ["--runtime", runtime]
-    cmd += [image, "python", "-S", "-c", BOOTSTRAP_SOURCE]
+    cmd += [image, "python", "-S", "-c", _LOADER]
     return cmd
 
 
@@ -258,42 +635,52 @@ def _extract_result(stdout: bytes, nonce: str) -> Optional[dict]:
         return None
 
 
-def run_in_docker(
-    repo_files: dict[str, str],
-    targets: list[str],
-    canary: dict,
-    sitecustomize_source: str,
-    runner_source: str,
-    timeout_per_file: float = 4.0,
-) -> tuple[list[str], list[str], Optional[str]]:
-    """Detonate `targets` inside a locked-down container.
+def canary_container_paths(canary: dict) -> list[str]:
+    return [f"{CONTAINER_ROOT}/{rel}" for rel in canary["files"]]
 
-    Returns (raw_event_json_lines, executed_targets, error_message_or_None).
+
+def run_in_docker(
+    plan: list[dict],
+    repo_files: dict[str, str],
+    canary: dict,
+    hook_files: dict[str, str],
+    timeout_per_file: float = 4.0,
+    instrument: bool = True,
+) -> tuple[Optional[dict], Optional[str]]:
+    """Detonate the `plan` targets inside a locked-down container.
+
+    `hook_files` maps file names to install in the hooks directory (sitecustomize.py,
+    the Python runner, the Node preload). With `instrument=False` the Python hooks are not
+    loaded, which is how the tests check that the kernel trace alone still sees everything.
+
+    Returns (result, error). `result` has `trace_mode` and one entry per executed target
+    with its raw hook event lines and filtered strace lines keyed by pid.
     """
     image = sandbox_image()
     ensure_image(image)
 
     nonce = secrets.token_hex(16)
-    files: dict[str, str] = {}
-    for rel, content in repo_files.items():
-        files[f"repo/{rel}"] = content
+    files: dict[str, str] = {f"repo/{rel}": content for rel, content in repo_files.items()}
     files.update(canary["files"])
-    files["hooks/sitecustomize.py"] = sitecustomize_source
-    files["hooks/_gitcyber_runner.py"] = runner_source
+    for name, content in hook_files.items():
+        files[f"hooks/{name}"] = content
 
     bundle = {
+        "bootstrap": BOOTSTRAP_SOURCE,
         "nonce": nonce,
         "timeout_per_file": timeout_per_file,
-        "targets": targets,
+        "instrument": instrument,
+        "targets": plan,
         "files": files,
         "env_vars": canary["env_vars"],
         "canary_tokens": canary["tokens"],
-        "canary_paths": [f"{CONTAINER_ROOT}/{rel}" for rel in canary["files"]],
+        "canary_paths": canary_container_paths(canary),
+        "kernel_trace_src": _KERNEL_TRACE_SOURCE,
     }
 
     container_name = f"gitcyber-sbx-{secrets.token_hex(6)}"
     cmd = build_docker_command(container_name, image)
-    wall_timeout = timeout_per_file * max(1, len(targets)) + 2.5 * len(targets) + 30.0
+    wall_timeout = (timeout_per_file + 8.0) * max(1, len(plan)) + 40.0
     try:
         proc = subprocess.run(
             cmd,
@@ -302,12 +689,12 @@ def run_in_docker(
             timeout=wall_timeout,
         )
     except subprocess.TimeoutExpired:
-        return [], [], f"sandbox container exceeded {wall_timeout:.0f}s wall-clock limit and was destroyed"
+        return None, f"sandbox container exceeded {wall_timeout:.0f}s wall-clock limit and was destroyed"
     finally:
         _force_remove(container_name)
 
     result = _extract_result(proc.stdout, nonce)
     if result is None:
         err = proc.stderr.decode("utf-8", errors="ignore").strip()[-400:]
-        return [], [], f"sandbox container returned no result (exit {proc.returncode}): {err}"
-    return list(result.get("events", [])), list(result.get("executed", [])), None
+        return None, f"sandbox container returned no result (exit {proc.returncode}): {err}"
+    return result, None

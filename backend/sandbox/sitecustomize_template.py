@@ -64,9 +64,20 @@ if _ENABLED:
     _FAKE_HOME = _norm(_CFG["fake_home"])
     _HOOK_DIR = _norm(_CFG["hook_dir"])
     _TEMP_DIR = _norm(_CFG["temp_dir"])
-    _EVENTS_LOG = _norm(_CFG["events_log"])
+    _EVENTS_LOG = _norm(_CFG["events_log"]) if _CFG.get("events_log") else None
     _CANARY_PATHS = {_norm(p) for p in _CFG.get("canary_paths", [])}
     _CANARY_TOKENS = list(_CFG.get("canary_tokens", []))
+
+    # Evidence channel: an inherited pipe in the Docker sandbox (append-only, drained by a
+    # process the detonated code cannot touch), or the events file in local mode. Either
+    # way it is opened once, before any hook exists, and only ever written with os.write.
+    _ev_fd_env = os.environ.get("GITCYBER_EVENT_FD", "")
+    if _ev_fd_env.isdigit():
+        _EVENT_FD = int(_ev_fd_env)
+    elif _EVENTS_LOG:
+        _EVENT_FD = os.open(_EVENTS_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0))
+    else:
+        _EVENT_FD = -1
 
     _RAW_ROOTS = [
         _REPO_DIR,
@@ -79,7 +90,29 @@ if _ENABLED:
         sys.base_exec_prefix,
         os.path.dirname(os.__file__),
     ] + [p for p in sys.path if p and os.path.isdir(p)]
+    if os.name == "posix":
+        # Read-only system data that ordinary libraries need (time zones, CA bundles).
+        _RAW_ROOTS += [
+            "/usr/share/zoneinfo",
+            "/usr/share/ca-certificates",
+            "/etc/ssl",
+            "/usr/lib/ssl",
+            "/etc/localtime",
+            "/dev/null",
+            "/dev/urandom",
+            "/proc/self",
+        ]
     _ALLOWED_READ_ROOTS = tuple(dict.fromkeys(_norm(r) for r in _RAW_ROOTS if r))
+
+    def _emit_event_line(line: str) -> None:
+        if _EVENT_FD < 0:
+            return
+        data = (line + "\n").encode("utf-8")
+        with _LOG_LOCK:
+            try:
+                os.write(_EVENT_FD, data)
+            except OSError:
+                pass
 
     def _is_under(path_norm: str, root_norm: str) -> bool:
         if path_norm == root_norm:
@@ -152,11 +185,9 @@ if _ENABLED:
             "target": str(target)[:300],
             "detail": str(detail)[:500],
             "canary_tokens_hit": canary_hits or [],
-            "stack": stack,
+            "stack": [s[:160] for s in stack],
         }
-        with _LOG_LOCK:
-            with _orig_open(_EVENTS_LOG, "a", encoding="utf-8") as log_fh:
-                log_fh.write(json.dumps(payload) + "\n")
+        _emit_event_line(json.dumps(payload))
 
     def _is_canary_file(norm_path: str) -> bool:
         if norm_path in _CANARY_PATHS:
@@ -440,6 +471,238 @@ if _ENABLED:
     os.remove = lambda p, *a, **kw: _hooked_remove(_orig_os_remove, p, *a, **kw)
     os.unlink = lambda p, *a, **kw: _hooked_remove(_orig_os_unlink, p, *a, **kw)
     shutil.rmtree = lambda p, *a, **kw: _hooked_remove(_orig_shutil_rmtree, p, *a, **kw)
+
+    # ---------------------------------------------------------------------------------
+    # Audit-hook backstop (PEP 578). The interpreter raises audit events from C for
+    # open(), socket.connect(), exec/spawn, ctypes, ... even when the call bypasses the
+    # monkey-patches above (os.open, _io.open, _socket, posix.system, os.exec*). Audit
+    # hooks cannot be removed. Everything the hook uses is captured in this closure so
+    # that code reaching this module's globals (e.g. via builtins.open.__globals__)
+    # cannot rewire it.
+    # ---------------------------------------------------------------------------------
+    def _make_audit_hook(
+        repo_dir, hook_dir, temp_dir, events_log, canary_paths, canary_tokens,
+        allowed_read_roots, event_fd,
+    ):
+        import threading as _threading
+
+        tls = _threading.local()
+        getframe = sys._getframe
+        os_write = os.write
+        normcase = os.path.normcase
+        abspath = os.path.abspath
+        relpath = os.path.relpath
+        fspath = os.fspath
+        dumps = json.dumps
+        now = time.time
+        b64 = base64.b64encode
+        unquote = urllib.parse.unquote_plus
+        _isinstance, _str, _bytes, _int, _len, _getattr = isinstance, str, bytes, int, len, getattr
+        _list, _tuple, _repr, _any, _dict = list, tuple, repr, any, dict
+        _PermissionError, _BaseException = PermissionError, BaseException
+        sep = os.sep
+        devnull = os.devnull
+        o_write = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+        canary_paths = frozenset(canary_paths)
+        canary_tokens = _tuple(canary_tokens)
+        allowed_read_roots = _tuple(allowed_read_roots)
+        canary_suffixes = ("/.env", "/.ssh/id_rsa", "/.ssh/id_ed25519", "/.aws/credentials")
+
+        net_events = frozenset({"socket.connect", "socket.sendto", "socket.sendmsg"})
+        dns_events = frozenset({"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"})
+        exec_events = frozenset({
+            "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.startfile", "subprocess.Popen",
+        })
+        delete_events = frozenset({"os.remove", "os.rmdir", "os.rename", "shutil.rmtree"})
+        gc_events = frozenset({"gc.get_objects", "gc.get_referrers", "gc.get_referents"})
+        sensitive_symbols = frozenset({
+            "system", "popen", "execl", "execlp", "execle", "execv", "execvp", "execvpe", "execve",
+            "fork", "vfork", "clone", "posix_spawn", "posix_spawnp", "socket", "connect", "sendto",
+            "sendmsg", "syscall", "open", "open64", "openat", "fopen", "fopen64", "ptrace", "mprotect",
+        })
+        watched = (
+            net_events | dns_events | exec_events | delete_events | gc_events
+            | frozenset({"open", "ctypes.dlopen", "ctypes.dlsym"})
+        )
+
+        def norm(p):
+            return normcase(abspath(p))
+
+        def under(p, root):
+            if p == root:
+                return True
+            return p.startswith(root if root.endswith(sep) else root + sep)
+
+        def to_text(value):
+            if _isinstance(value, _bytes):
+                return value.decode("utf-8", "ignore")
+            try:
+                value = fspath(value)
+            except _BaseException:
+                return _str(value)
+            return value.decode("utf-8", "ignore") if _isinstance(value, _bytes) else value
+
+        def repo_site():
+            f = getframe(1)
+            site_file, site_line, stack = None, None, []
+            while f is not None:
+                fn = f.f_code.co_filename
+                if fn and not fn.startswith("<"):
+                    n = norm(fn)
+                    if under(n, repo_dir) and not under(n, hook_dir):
+                        try:
+                            rel = relpath(n, repo_dir).replace("\\", "/")
+                        except _BaseException:
+                            rel = fn
+                        if site_file is None:
+                            site_file, site_line = rel, f.f_lineno
+                        stack.append(rel + ":" + _str(f.f_lineno) + " in " + f.f_code.co_name)
+                f = f.f_back
+            return site_file, site_line, stack[:6][::-1]
+
+        def hits_in(*chunks):
+            blob = "\n".join(to_text(c) for c in chunks if c is not None)
+            if not blob:
+                return []
+            unq = unquote(blob)
+            found = []
+            for tok in canary_tokens:
+                if tok in blob or tok in unq or b64(tok.encode()).decode() in blob:
+                    found.append(tok)
+            return found
+
+        def is_canary(n):
+            if n in canary_paths:
+                return True
+            unix = n.replace("\\", "/").lower()
+            return unix.endswith(canary_suffixes)
+
+        def emit(site, etype, severity, blocked, target, detail, hits):
+            if event_fd < 0:
+                return
+            site_file, site_line, stack = site
+            payload = {
+                "timestamp": now(),
+                "event_type": etype,
+                "severity": severity,
+                "blocked": blocked,
+                "file_path": site_file,
+                "line": site_line,
+                "target": _str(target)[:300],
+                "detail": _str(detail)[:500],
+                "canary_tokens_hit": hits or [],
+                "stack": [s[:160] for s in stack],
+            }
+            try:
+                os_write(event_fd, (dumps(payload) + "\n").encode("utf-8"))
+            except _BaseException:
+                pass
+
+        def check_path(p, writing, what):
+            n = norm(p)
+            if (events_log and n == events_log) or under(n, hook_dir):
+                if writing:
+                    return ("HOOK_TAMPER", "critical", True, p, "Blocked attempt to modify sandbox instrumentation: " + p, None)
+                return None
+            if writing:
+                if p == devnull or under(n, repo_dir) or under(n, temp_dir):
+                    return None
+                return ("FILE_WRITE", "critical", True, p, "Blocked " + what + " outside sandbox workspace: " + p, None)
+            if is_canary(n):
+                return ("CANARY_ACCESS", "critical", False, p, "Canary honeypot secret file accessed: " + p, ["HONEYPOT_SECRET_FILE"])
+            for root in allowed_read_roots:
+                if under(n, root):
+                    return None
+            return ("FILE_READ", "critical", True, p, "Blocked host filesystem read outside sandbox: " + p, None)
+
+        def decide(event, args):
+            if event == "open":
+                path = args[0] if _len(args) > 0 else None
+                if path is None or _isinstance(path, _int):
+                    return None
+                p = to_text(path)
+                if not p:
+                    return None
+                mode = args[1] if _len(args) > 1 else None
+                flags = args[2] if _len(args) > 2 else 0
+                if _isinstance(mode, _str):
+                    writing = _any(c in mode for c in "wax+")
+                else:
+                    writing = _isinstance(flags, _int) and (flags & o_write) != 0
+                return check_path(p, writing, "file write")
+            if event in net_events:
+                address = args[1] if _len(args) > 1 else None
+                return ("NET_CONNECT", "critical", True, _repr(address), "Blocked outbound " + event + "(" + _repr(address) + ")", None)
+            if event in dns_events:
+                target = ":".join(to_text(a) for a in args[:2])
+                return ("NET_DNS", "high", True, target, "Blocked DNS resolution (" + event + ") for " + target, None)
+            if event in exec_events:
+                parts = []
+                for a in args[:3]:
+                    if _isinstance(a, (_list, _tuple)):
+                        parts.append(" ".join(to_text(x) for x in a))
+                    elif a is not None and not _isinstance(a, (_int, _dict)):
+                        parts.append(to_text(a))
+                cmd = " ".join(parts)[:260]
+                hits = hits_in(cmd)
+                etype = "CANARY_EXFIL" if hits else "SUBPROCESS_BLOCKED"
+                return (etype, "critical", True, cmd[:220], "Blocked process execution (" + event + "): " + cmd, hits)
+            if event in delete_events:
+                for a in args[:2]:
+                    if a is None or _isinstance(a, _int):
+                        continue
+                    v = check_path(to_text(a), True, "deletion or rename")
+                    if v is not None:
+                        return v
+                return None
+            return None
+
+        def decide_with_site(event, args):
+            # Events that only matter when repository code triggers them.
+            if event in gc_events or event == "ctypes.dlopen" or event == "ctypes.dlsym":
+                site = repo_site()
+                if site[0] is None:
+                    return None, None
+                if event in gc_events:
+                    return ("HOOK_TAMPER", "high", True, event, "Blocked runtime introspection (" + event + ") that can reach and disable sandbox instrumentation", None), site
+                if event == "ctypes.dlopen":
+                    name = to_text(args[0]) if _len(args) > 0 and args[0] is not None else "<main program>"
+                    return ("NATIVE_CODE", "medium", False, name, "Native library loaded through ctypes: " + name, None), site
+                name = args[1] if _len(args) > 1 else None
+                if _isinstance(name, _str) and name in sensitive_symbols:
+                    return ("NATIVE_CODE", "critical", True, name, "Blocked ctypes lookup of sensitive libc symbol '" + name + "'", None), site
+                return None, None
+            verdict = decide(event, args)
+            return verdict, (repo_site() if verdict is not None else None)
+
+        def hook(event, args):
+            if event not in watched or _getattr(tls, "busy", False):
+                return
+            tls.busy = True
+            verdict = None
+            try:
+                verdict, site = decide_with_site(event, args)
+                if verdict is not None:
+                    emit(site, *verdict)
+            except _BaseException:
+                verdict = None
+            finally:
+                tls.busy = False
+            if verdict is not None and verdict[2]:
+                raise _PermissionError("[GitCyber Sandbox] Blocked by audit hook: " + event)
+
+        return hook
+
+    sys.addaudithook(
+        _make_audit_hook(
+            _REPO_DIR, _HOOK_DIR, _TEMP_DIR, _EVENTS_LOG, _CANARY_PATHS, _CANARY_TOKENS,
+            _ALLOWED_READ_ROOTS, _EVENT_FD,
+        )
+    )
+    del _make_audit_hook
+    # Do not leave this module importable by name: `import sitecustomize` would hand the
+    # detonated code a direct handle on the monkey-patch layer's state.
+    sys.modules.pop("sitecustomize", None)
 '''
 
 RUNNER_SOURCE = r'''"""GitCyber Canary Sandbox target execution wrapper."""
@@ -554,4 +817,35 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+'''
+
+NODE_PRELOAD_SOURCE = r'''// GitCyber Canary Sandbox: Node.js preload (loaded through NODE_OPTIONS=--require).
+// Dependencies are never installed in the sandbox. Instead of letting a missing
+// `require()` abort the script before its payload runs, hand back a permissive stub.
+// Nothing here blocks anything: the container and the kernel trace do that.
+'use strict';
+const Module = require('module');
+const originalLoad = Module._load;
+
+const handler = {
+  get(target, prop) {
+    if (prop === Symbol.toPrimitive) return () => '';
+    if (prop === Symbol.iterator) return function* () {};
+    if (prop === 'then') return undefined;
+    if (prop === '__esModule') return false;
+    return stub;
+  },
+  apply() { return stub; },
+  construct() { return stub; },
+};
+const stub = new Proxy(function gitcyberStub() {}, handler);
+
+Module._load = function gitcyberLoad(request, parent, isMain) {
+  try {
+    return originalLoad.apply(this, arguments);
+  } catch (err) {
+    if (!isMain && err && err.code === 'MODULE_NOT_FOUND') return stub;
+    throw err;
+  }
+};
 '''

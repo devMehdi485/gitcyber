@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import shutil
 import subprocess
 import sys
@@ -14,9 +15,34 @@ from typing import Literal, Optional
 from backend.models import Finding, RepoFile, SandboxEvent
 from backend.sandbox.canary import generate_canary_material, seed_canary_environment
 from backend.sandbox.docker_backend import docker_available, run_in_docker
-from backend.sandbox.sitecustomize_template import RUNNER_SOURCE, SITECUSTOMIZE_SOURCE
+from backend.sandbox.kernel_trace import merge_with_hooks
+from backend.sandbox.sitecustomize_template import (
+    NODE_PRELOAD_SOURCE,
+    RUNNER_SOURCE,
+    SITECUSTOMIZE_SOURCE,
+)
 
 _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+SandboxBackend = Literal["docker", "local", "unavailable"]
+
+# npm runs these automatically on `npm install`: exactly the supply-chain attack surface.
+_NPM_LIFECYCLE_SCRIPTS = ("preinstall", "install", "postinstall", "prepare")
+_SHELL_ENTRY_NAMES = {"install.sh", "setup.sh", "bootstrap.sh", "postinstall.sh"}
+_KIND_ORDER = {"python": 0, "npm_script": 1, "make": 2, "shell": 3, "node": 4}
+
+
+def _norm_path(path: str) -> str:
+    return path.replace("\\", "/")
+
+
+def _best_ranks(static_findings: list[Finding]) -> dict[str, int]:
+    ranks: dict[str, int] = {}
+    for finding in static_findings:
+        fp = _norm_path(finding.file_path)
+        rank = _SEVERITY_RANK.get(finding.severity, 4)
+        ranks[fp] = min(ranks.get(fp, 99), rank)
+    return ranks
 
 
 def select_detonation_targets(
@@ -25,17 +51,12 @@ def select_detonation_targets(
     max_targets: int = 8,
 ) -> list[str]:
     """Select the highest-priority Python entrypoints and suspicious modules to detonate."""
-    py_files = [f.path.replace("\\", "/") for f in files if f.language == "python"]
+    py_files = [_norm_path(f.path) for f in files if f.language == "python"]
     if not py_files:
         return []
 
     py_set = set(py_files)
-    file_best_rank: dict[str, int] = {}
-    for finding in static_findings:
-        fp = finding.file_path.replace("\\", "/")
-        if fp in py_set:
-            rank = _SEVERITY_RANK.get(finding.severity, 4)
-            file_best_rank[fp] = min(file_best_rank.get(fp, 99), rank)
+    file_best_rank = {fp: r for fp, r in _best_ranks(static_findings).items() if fp in py_set}
 
     priority_names = ("setup.py", "main.py", "app.py", "cli.py", "__main__.py")
 
@@ -47,12 +68,64 @@ def select_detonation_targets(
 
     ordered = sorted(py_files, key=_sort_key)
     # Put setup.py and suspicious modules first, skip empty __init__.py unless flagged
-    filtered = [
-        p
-        for p in ordered
-        if not p.endswith("/__init__.py") or p in file_best_rank
-    ]
+    filtered = [p for p in ordered if not p.endswith("/__init__.py") or p in file_best_rank]
     return (filtered or ordered)[:max_targets]
+
+
+def build_detonation_plan(
+    files: list[RepoFile],
+    static_findings: list[Finding],
+    max_targets: int = 8,
+) -> list[dict]:
+    """Pick what to execute: Python modules, npm lifecycle scripts, and flagged
+    Makefiles, shell scripts and JavaScript files. Highest risk first."""
+    ranks = _best_ranks(static_findings)
+    entries: list[tuple[tuple[int, int, str], dict]] = []
+
+    py_order = select_detonation_targets(files, static_findings, max_targets=max_targets)
+    for pos, path in enumerate(py_order):
+        rank = ranks.get(path, 10)
+        entries.append(((rank, 0, f"{pos:04d}"), {"kind": "python", "path": path, "label": path}))
+
+    for f in files:
+        path = _norm_path(f.path)
+        base = posixpath.basename(path).lower()
+        if "node_modules/" in path:
+            continue
+        rank = ranks.get(path)
+
+        if base == "package.json":
+            try:
+                scripts = json.loads(f.content).get("scripts") or {}
+            except (ValueError, AttributeError):
+                scripts = {}
+            if not isinstance(scripts, dict):
+                continue
+            for key in _NPM_LIFECYCLE_SCRIPTS:
+                cmd = scripts.get(key)
+                if isinstance(cmd, str) and cmd.strip():
+                    entries.append((
+                        (min(rank if rank is not None else 1, 1), _KIND_ORDER["npm_script"], path + key),
+                        {"kind": "npm_script", "path": path, "label": f"{path}#{key}", "command": cmd[:2000]},
+                    ))
+        elif base in ("makefile", "gnumakefile") and rank is not None and rank <= 2:
+            entries.append((
+                (rank, _KIND_ORDER["make"], path),
+                {"kind": "make", "path": path, "label": f"{path}#default"},
+            ))
+        elif f.language == "shell" and ((rank is not None and rank <= 3) or base in _SHELL_ENTRY_NAMES):
+            entries.append((
+                (rank if rank is not None else 3, _KIND_ORDER["shell"], path),
+                {"kind": "shell", "path": path, "label": path},
+            ))
+        elif f.language == "javascript" and rank is not None and rank <= 2:
+            entries.append((
+                (rank, _KIND_ORDER["node"], path),
+                {"kind": "node", "path": path, "label": path},
+            ))
+
+    entries.sort(key=lambda e: e[0])
+    return [e[1] for e in entries[:max_targets]]
 
 
 def _safe_write_repo_files(repo_dir: Path, files: list[RepoFile]) -> None:
@@ -110,70 +183,95 @@ def _dedupe_events(raw_events: list[SandboxEvent]) -> list[SandboxEvent]:
     return unique
 
 
-def _correlate_findings(
-    events: list[SandboxEvent],
-) -> list[Finding]:
+def _finding(idx: str, ev: SandboxEvent, severity: str, title: str, snippet: str, cwe: str, indicators: list[str]) -> Finding:
+    origin = " (kernel trace)" if ev.source == "kernel" else ""
+    return Finding(
+        id=f"sbx-{idx}",
+        layer="canary_sandbox",
+        severity=severity,
+        title=title + origin,
+        description=ev.detail,
+        file_path=ev.file_path or "<sandbox>",
+        line=ev.line,
+        code_snippet=snippet,
+        cwe=cwe,
+        indicators=indicators + (["kernel-trace"] if ev.source == "kernel" else []),
+    )
+
+
+def _correlate_findings(events: list[SandboxEvent]) -> list[Finding]:
     findings: list[Finding] = []
-    canary_files = {
-        ev.file_path
-        for ev in events
-        if ev.event_type == "CANARY_ACCESS" and ev.file_path
-    }
+    canary_files = {ev.file_path for ev in events if ev.event_type == "CANARY_ACCESS" and ev.file_path}
+    evasions: dict[str, list[SandboxEvent]] = {}
 
     for idx, ev in enumerate(events, start=1):
+        if ev.evasion:
+            evasions.setdefault(ev.file_path or "<sandbox>", []).append(ev)
         is_exfil_chain = (
-            ev.event_type in {"NET_CONNECT", "HTTP_REQUEST", "CANARY_EXFIL", "SUBPROCESS_BLOCKED"}
+            ev.event_type in {"NET_CONNECT", "NET_DNS", "HTTP_REQUEST", "CANARY_EXFIL", "SUBPROCESS_BLOCKED", "PROCESS_EXEC"}
             and ev.file_path in canary_files
+            and ev.severity in {"critical", "high"}
         )
         if ev.event_type == "CANARY_EXFIL" or is_exfil_chain:
-            findings.append(
-                Finding(
-                    id=f"sbx-exfil-{idx}",
-                    layer="canary_sandbox",
-                    severity="critical",
-                    title="Runtime Canary Secret Exfiltration Intercepted",
-                    description=ev.detail,
-                    file_path=ev.file_path or "<sandbox>",
-                    line=ev.line,
-                    code_snippet=f"Target: {ev.target}",
-                    cwe="CWE-200",
-                    indicators=["canary-exfil", ev.event_type.lower(), *ev.canary_tokens_hit],
-                )
-            )
+            findings.append(_finding(
+                f"exfil-{idx}", ev, "critical", "Runtime Canary Secret Exfiltration Intercepted",
+                f"Target: {ev.target}", "CWE-200", ["canary-exfil", ev.event_type.lower(), *ev.canary_tokens_hit],
+            ))
         elif ev.event_type == "CANARY_ACCESS":
-            findings.append(
-                Finding(
-                    id=f"sbx-canary-{idx}",
-                    layer="canary_sandbox",
-                    severity="critical",
-                    title="Canary Honeypot Secret Accessed at Runtime",
-                    description=ev.detail,
-                    file_path=ev.file_path or "<sandbox>",
-                    line=ev.line,
-                    code_snippet=f"Accessed: {ev.target}",
-                    cwe="CWE-522",
-                    indicators=["canary-access", *ev.canary_tokens_hit],
-                )
-            )
+            findings.append(_finding(
+                f"canary-{idx}", ev, "critical", "Canary Honeypot Secret Accessed at Runtime",
+                f"Accessed: {ev.target}", "CWE-522", ["canary-access", *ev.canary_tokens_hit],
+            ))
+        elif ev.event_type == "HOOK_TAMPER":
+            findings.append(_finding(
+                f"tamper-{idx}", ev, "critical", "Sandbox Tampering Attempt",
+                f"Target: {ev.target}", "CWE-693", ["sandbox-tamper"],
+            ))
+        elif ev.event_type == "PROCESS_EXEC":
+            severity = "critical" if ev.evasion else ev.severity
+            if severity in {"critical", "high", "medium"}:
+                findings.append(_finding(
+                    f"exec-{idx}", ev, severity, "Process Spawned During Detonation",
+                    f"Command: {ev.target}", "CWE-78", ["process-exec"],
+                ))
+        elif ev.event_type == "RESOURCE_LIMIT":
+            findings.append(_finding(
+                f"resource-{idx}", ev, "medium", "Resource Exhaustion Contained by Sandbox",
+                f"Limit reached: {ev.target}", "CWE-400", ["resource-exhaustion"],
+            ))
+        elif ev.event_type == "NATIVE_CODE":
+            title = "Native Code Call Blocked" if ev.blocked else "Native Library Loaded at Runtime"
+            findings.append(_finding(
+                f"native-{idx}", ev, ev.severity, title, f"Symbol/library: {ev.target}", "CWE-829", ["native-code"],
+            ))
         elif ev.blocked:
-            findings.append(
-                Finding(
-                    id=f"sbx-block-{idx}",
-                    layer="canary_sandbox",
-                    severity=ev.severity,
-                    title=f"Runtime {ev.event_type} Blocked by Sandbox",
-                    description=ev.detail,
-                    file_path=ev.file_path or "<sandbox>",
-                    line=ev.line,
-                    code_snippet=f"Blocked target: {ev.target}",
-                    cwe="CWE-78" if ev.event_type == "SUBPROCESS_BLOCKED" else "CWE-200",
-                    indicators=["sandbox-blocked", ev.event_type.lower()],
-                )
-            )
+            findings.append(_finding(
+                f"block-{idx}", ev, ev.severity, f"Runtime {ev.event_type} Blocked by Sandbox",
+                f"Blocked target: {ev.target}",
+                "CWE-78" if ev.event_type == "SUBPROCESS_BLOCKED" else "CWE-200",
+                ["sandbox-blocked", ev.event_type.lower()],
+            ))
+
+    for n, (path, evs) in enumerate(sorted(evasions.items()), start=1):
+        kinds = sorted({e.event_type for e in evs})
+        findings.append(Finding(
+            id=f"sbx-evasion-{n}",
+            layer="canary_sandbox",
+            severity="critical",
+            title="Sandbox Instrumentation Evasion Detected",
+            description=(
+                f"The kernel trace recorded {len(evs)} action(s) ({', '.join(kinds)}) that the in-process "
+                "Python instrumentation never reported. The code reached the system through a path that "
+                "skips the hooks (raw sockets, ctypes, native code or exec), which is a strong indicator "
+                "of deliberately evasive malware. The container still contained it."
+            ),
+            file_path=path,
+            line=None,
+            code_snippet="; ".join(e.target for e in evs[:4])[:300],
+            cwe="CWE-693",
+            indicators=["instrumentation-evasion", "kernel-trace", *[k.lower() for k in kinds]],
+        ))
     return findings
-
-
-SandboxBackend = Literal["docker", "local", "unavailable"]
 
 
 def resolve_backend(trusted: bool = False) -> SandboxBackend:
@@ -208,21 +306,44 @@ def _materializable_files(files: list[RepoFile]) -> dict[str, str]:
     return out
 
 
-def _timeout_event(rel_target: str, timeout_per_file: float) -> str:
-    return json.dumps(
-        {
-            "timestamp": 0.0,
-            "event_type": "RUNTIME_ERROR",
-            "severity": "medium",
-            "blocked": True,
-            "file_path": rel_target,
-            "line": None,
-            "target": rel_target,
-            "detail": f"Execution exceeded {timeout_per_file}s sandbox timeout and was terminated.",
-            "canary_tokens_hit": [],
-            "stack": [],
-        }
-    )
+def _timeout_event(file_path: str, label: str, timeout_per_file: float) -> dict:
+    return {
+        "timestamp": 0.0,
+        "event_type": "RUNTIME_ERROR",
+        "severity": "medium",
+        "blocked": True,
+        "file_path": file_path,
+        "line": None,
+        "target": label,
+        "detail": f"Execution exceeded {timeout_per_file}s sandbox timeout and was terminated.",
+        "canary_tokens_hit": [],
+        "stack": [],
+    }
+
+
+def _resource_events(t: dict) -> list[dict]:
+    """Container limits hit while this target ran alone (fork bomb, memory exhaustion)."""
+    pressure = t.get("pressure") or {}
+    out = []
+    if pressure.get("fork_limit", 0) > 0:
+        out.append(("fork limit", f"The code tried to create more processes than the sandbox allows "
+                                  f"({pressure['fork_limit']} fork(s) refused by the PID limit)."))
+    if pressure.get("oom_kill", 0) > 0:
+        out.append(("memory limit", f"The code exhausted the sandbox memory limit and "
+                                    f"{pressure['oom_kill']} process(es) were killed."))
+    return [{
+        "timestamp": 0.0,
+        "event_type": "RESOURCE_LIMIT",
+        "severity": "medium",
+        "blocked": True,
+        "file_path": t["path"],
+        "line": None,
+        "target": what,
+        "detail": detail,
+        "canary_tokens_hit": [],
+        "stack": [],
+        "source": "kernel",
+    } for what, detail in out]
 
 
 def _run_local(
@@ -274,6 +395,7 @@ def _run_local(
         )
 
         executed: list[str] = []
+        timeouts: list[str] = []
         for rel_target in targets:
             target_file = (repo_dir / rel_target).resolve()
             if not target_file.exists():
@@ -289,10 +411,9 @@ def _run_local(
                     text=True,
                 )
             except subprocess.TimeoutExpired:
-                with events_log.open("a", encoding="utf-8") as fh:
-                    fh.write(_timeout_event(rel_target, timeout_per_file) + "\n")
+                timeouts.append(json.dumps(_timeout_event(rel_target, rel_target, timeout_per_file)))
 
-        lines = events_log.read_text(encoding="utf-8", errors="ignore").splitlines()
+        lines = events_log.read_text(encoding="utf-8", errors="ignore").splitlines() + timeouts
         return lines, executed
     finally:
         shutil.rmtree(sandbox_root, ignore_errors=True)
@@ -313,18 +434,54 @@ def _sandbox_notice(idx: str, title: str, description: str, severity: str = "inf
     )
 
 
+def _hook_event_dicts(lines: list[str]) -> list[dict]:
+    """Parse events reported by the in-process hooks. They come from inside the detonated
+    process, so they may be forged: they can never claim kernel provenance."""
+    out: list[dict] = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        ev["source"] = "hook"
+        ev["evasion"] = False
+        for key, limit in (("target", 300), ("detail", 500)):
+            if isinstance(ev.get(key), str):
+                ev[key] = ev[key][:limit]
+        out.append(ev)
+    return out
+
+
+def _to_events(dicts: list[dict]) -> list[SandboxEvent]:
+    events: list[SandboxEvent] = []
+    for d in dicts:
+        try:
+            events.append(SandboxEvent.model_validate(d))
+        except Exception:
+            continue
+    return events
+
+
 def detonate_repository(
     files: list[RepoFile],
     static_findings: list[Finding],
     timeout_per_file: float = 4.0,
     backend: Optional[SandboxBackend] = None,
+    instrument: bool = True,
 ) -> tuple[list[SandboxEvent], list[Finding], list[str]]:
-    """Execute the highest-priority Python targets inside the Canary Sandbox and capture hooks.
+    """Execute the highest-priority targets inside the Canary Sandbox.
 
     `backend` defaults to `resolve_backend(trusted=False)`, i.e. Docker or nothing.
+    `instrument=False` (Docker only) skips the Python hooks so that tests can check that
+    the kernel trace alone still records what the code did.
     """
-    targets = select_detonation_targets(files, static_findings)
-    if not targets:
+    plan = build_detonation_plan(files, static_findings)
+    if not plan:
         return [], [], []
 
     backend = backend or resolve_backend(trusted=False)
@@ -340,39 +497,81 @@ def detonate_repository(
             )
         ], []
 
-    extra_findings: list[Finding] = []
-    if backend == "docker":
-        canary = generate_canary_material()
-        raw_lines, executed, error = run_in_docker(
-            _materializable_files(files),
-            targets,
-            canary,
-            SITECUSTOMIZE_SOURCE,
-            RUNNER_SOURCE,
-            timeout_per_file=timeout_per_file,
-        )
-        if error:
-            extra_findings.append(
-                _sandbox_notice(
-                    "error",
-                    "Canary Sandbox Container Failed",
-                    f"The isolated detonation did not complete: {error}",
-                    severity="medium",
-                )
+    if backend == "local":
+        py_targets = [t["path"] for t in plan if t["kind"] == "python"]
+        if not py_targets:
+            return [], [], []
+        raw_lines, executed = _run_local(files, py_targets, timeout_per_file)
+        events = _dedupe_events(_to_events(_hook_event_dicts(raw_lines)))
+        return events, _correlate_findings(events), executed
+
+    canary = generate_canary_material()
+    result, error = run_in_docker(
+        plan,
+        _materializable_files(files),
+        canary,
+        {
+            "sitecustomize.py": SITECUSTOMIZE_SOURCE,
+            "_gitcyber_runner.py": RUNNER_SOURCE,
+            "node_preload.js": NODE_PRELOAD_SOURCE,
+        },
+        timeout_per_file=timeout_per_file,
+        instrument=instrument,
+    )
+    if error or result is None:
+        return [], [
+            _sandbox_notice(
+                "error",
+                "Canary Sandbox Container Failed",
+                f"The isolated detonation did not complete: {error}",
+                severity="medium",
             )
-    else:
-        raw_lines, executed = _run_local(files, targets, timeout_per_file)
+        ], []
 
-    raw_events: list[SandboxEvent] = []
-    for line in raw_lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            raw_events.append(SandboxEvent.model_validate_json(line))
-        except Exception:
-            continue
+    trace_on = result.get("trace_mode") != "off"
+    raw: list[dict] = []
+    executed: list[str] = []
+    flooded: list[tuple[str, int]] = []
+    for t in result.get("targets", []):
+        executed.append(t["label"])
+        hook_events = _hook_event_dicts(t.get("hook_lines", []))
+        kernel_events = [dict(ev, source="kernel", file_path=t["path"]) for ev in t.get("kernel_events", [])]
+        if t.get("kernel_omitted"):
+            flooded.append((t["path"], int(t["kernel_omitted"])))
+        instrumented = instrument and t["kind"] == "python" and trace_on
+        raw.extend(merge_with_hooks(hook_events, kernel_events, instrumented))
+        if t.get("timed_out"):
+            raw.append(_timeout_event(t["path"], t["label"], timeout_per_file))
+        raw.extend(_resource_events(t))
 
-    events = _dedupe_events(raw_events)
-    findings = _correlate_findings(events) + extra_findings
+    events = _dedupe_events(_to_events(raw))
+    findings = _correlate_findings(events)
+    for n, (path, omitted) in enumerate(flooded, start=1):
+        findings.append(Finding(
+            id=f"sbx-flood-{n}",
+            layer="canary_sandbox",
+            severity="medium",
+            title="Kernel Trace Flooded",
+            description=(
+                f"This target produced {omitted} more distinct system-level actions than the report keeps. "
+                "The least severe ones were dropped first, so the most serious evidence is shown above. "
+                "Generating that much activity in a few seconds is unusual and can be an attempt to "
+                "bury a payload under noise."
+            ),
+            file_path=path,
+            line=None,
+            code_snippet=None,
+            cwe="CWE-693",
+            indicators=["trace-flood", "kernel-trace"],
+        ))
+    if not trace_on:
+        findings.append(
+            _sandbox_notice(
+                "no-trace",
+                "Kernel Trace Unavailable",
+                "strace could not run in the sandbox container, so only the in-process Python hooks "
+                "recorded evidence and non-Python targets left no trace. Isolation was unaffected.",
+                severity="medium",
+            )
+        )
     return events, findings, executed

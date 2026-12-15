@@ -309,7 +309,7 @@ function renderSandboxTab(report) {
     : '<span class="text-slate-500">None</span>';
 
   const backendLabels = {
-    docker: ["Docker isolated (no network · read-only · no capabilities)", "text-emerald-300 border-emerald-500/40"],
+    docker: ["Docker isolated (no network · read-only · unprivileged uid · kernel trace)", "text-emerald-300 border-emerald-500/40"],
     local: ["Local hooks only (dev mode, NOT isolated)", "text-amber-300 border-amber-500/40"],
     unavailable: ["Skipped: Docker unavailable", "text-amber-300 border-amber-500/40"],
     disabled: ["Disabled", "text-slate-400 border-slate-700"],
@@ -319,7 +319,7 @@ function renderSandboxTab(report) {
   const header = `
     <div class="rounded-xl bg-[#050810] border border-slate-800 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
       <div class="w-full"><span class="text-slate-400">Sandbox backend:</span> <span class="px-1.5 py-0.5 rounded border ${backendCls}">${escapeHtml(backendText)}</span></div>
-      <div><span class="text-slate-400">Detonated Python targets:</span> ${execList}</div>
+      <div><span class="text-slate-400">Detonated targets:</span> ${execList}</div>
       <div class="text-slate-400">Blocked syscalls: <strong class="text-red-400">${report.stats.blocked_syscalls || 0}</strong> • Canary hits: <strong class="text-purple-400">${report.stats.canary_hits || 0}</strong></div>
     </div>
   `;
@@ -346,6 +346,13 @@ function renderSandboxTab(report) {
         ? '<span class="px-2 py-0.5 rounded bg-red-500/20 text-red-300 border border-red-500/40 text-[10px] font-bold">BLOCKED</span>'
         : '<span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] font-bold">OBSERVED</span>';
 
+      const origin = ev.source === "kernel"
+        ? '<span class="px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/40 text-[10px] font-bold" title="Observed by the syscall trace, outside the detonated process">KERNEL</span>'
+        : "";
+      const evasion = ev.evasion
+        ? '<span class="px-2 py-0.5 rounded bg-orange-500/20 text-orange-300 border border-orange-500/50 text-[10px] font-bold" title="The Python instrumentation never reported this: the code went around it">EVASION</span>'
+        : "";
+
       const tokens = ev.canary_tokens_hit?.length
         ? `<div class="mt-2 flex flex-wrap gap-1.5">${ev.canary_tokens_hit.map((t) => `<span class="text-[10px] font-mono px-2 py-0.5 rounded bg-purple-950/70 border border-purple-500/40 text-purple-200">Canary: ${escapeHtml(t)}</span>`).join("")}</div>`
         : "";
@@ -358,7 +365,7 @@ function renderSandboxTab(report) {
         <div class="rounded-xl border border-slate-800 bg-[#050810] p-4 font-mono text-xs space-y-1.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2">
-              ${tag}
+              ${tag}${origin}${evasion}
               <span class="font-bold text-white">${escapeHtml(ev.event_type)}</span>
               <span class="text-cyan-400">${escapeHtml(ev.file_path || "<runtime>")}${ev.line ? ":" + ev.line : ""}</span>
             </div>

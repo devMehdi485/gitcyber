@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
 
@@ -16,12 +18,22 @@ from backend.demo_repos import DEMO_SCENARIOS, get_demo_repo
 from backend.github_ingestor import RepoIngestionError
 from backend.models import DemoScenarioMeta, ScanReport, ScanRequest
 from backend.pipeline import SCAN_CACHE, run_scan
+from backend.sandbox.docker_backend import prewarm as prewarm_sandbox, sandbox_posture
 from backend.scoring import render_badge_svg
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = ROOT_DIR / "frontend"
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    # Build or pull the sandbox image in the background so the first scan does not wait.
+    if os.environ.get("GITCYBER_SKIP_PREWARM") != "1":
+        asyncio.get_running_loop().run_in_executor(None, prewarm_sandbox)
+    yield
+
+
 app = FastAPI(
+    lifespan=_lifespan,
     title="GitCyber Security Platform",
     description="Instant GitHub Repository Security Audit, Canary Sandbox Detonation & Mermaid.js Threat Visualization",
     version="2.0.0",
@@ -34,6 +46,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+
 if FRONTEND_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
 
@@ -44,9 +58,14 @@ def _sse(event: str, data: dict | str) -> str:
 
 
 @app.get("/api/health")
-async def health() -> dict[str, str]:
-    """Health check endpoint."""
-    return {"status": "ok", "service": "GitCyber", "version": "2.0.0"}
+async def health() -> dict:
+    """Health check endpoint, including the sandbox's isolation posture."""
+    return {
+        "status": "ok",
+        "service": "GitCyber",
+        "version": "2.0.0",
+        "sandbox": await asyncio.to_thread(sandbox_posture),
+    }
 
 
 @app.get("/api/demos", response_model=list[DemoScenarioMeta])

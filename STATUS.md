@@ -2,7 +2,7 @@
 
 **Date du relevé :** 2026-12-15  
 **Statut :** **Prototype MVP figé** (développement mis en pause pour audit sécurité, durcissement d'isolation et refonte/renforcement des tests).  
-**Environnement vérifié :** Windows (PowerShell 5.1), Python `3.14.6`, FastAPI + Uvicorn + pytest `9.2.0`. Mise à jour du 2026-12-15 (sandbox Docker) vérifiée sous Python `3.13.1`, pytest `9.1.1`, Docker Desktop `29.10.1` (moteur Linux).
+**Environnement vérifié :** Windows (PowerShell 5.1), Python `3.14.6`, FastAPI + Uvicorn + pytest `9.2.0`. Mises à jour du 2026-12-15 (sandbox Docker, puis durcissement de la sandbox) vérifiées sous Python `3.13.1`, pytest `9.1.1`, Docker Desktop `29.10.1` (moteur Linux, VM 4 CPU).
 
 Ce document décrit **factuellement** où en est le code aujourd'hui, ce qui a été vérifié, et surtout **quelles sont les failles de sécurité, limites architecturales et insuffisances des tests actuels** pour permettre à un autre développeur ou agent IA de reprendre sainement.
 
@@ -28,10 +28,13 @@ Ce document décrit **factuellement** où en est le code aujourd'hui, ce qui a �
   - Appel LLM optionnel (OpenAI/Gemini) présent dans le code (`_optional_llm_audit`), **non testé en réel** faute de clé API dans l'environnement lors des tests.
 - **Couche 2 — Canary Sandbox (`backend/sandbox/`)** :
   - `canary.py` génère des jetons canaris jetables (`.env`, `.ssh/id_rsa`, `.aws/credentials`) sans toucher au disque (`generate_canary_material`), ou les écrit dans un dossier temporaire pour le mode local.
-  - `docker_backend.py` exécute la détonation dans un conteneur jetable verrouillé (`--network none`, `--read-only`, `--cap-drop ALL`, `no-new-privileges`, utilisateur `nobody`, `--pids-limit 128`, `--memory 512m`, `--cpus 1`, tmpfs `noexec`, aucun montage hôte). Entrée par `stdin`, sortie sur `stdout` encadrée par un nonce.
-  - `detonator.py` choisit le backend (`resolve_backend`, variable `GITCYBER_SANDBOX` = `auto`/`docker`/`local`) et lance au plus 8 fichiers `.py` (`timeout=4.0s` chacun). En `auto` sans Docker, seuls les dépôts démo sont exécutés (hooks locaux) ; un dépôt GitHub réel n'est pas exécuté.
-  - Le runner relance une cible avec des modules factices si une dépendance tierce manque, pour que la charge placée après les `import` s'exécute.
-  - `sitecustomize_template.py` monkey-patche en Python pur `builtins.open`, `io.open`, `socket.socket.*`, `socket.create_connection`, `socket.getaddrinfo`, `socket.gethostbyname`, `urllib.request.urlopen`, `http.client.HTTPConnection.request`, `subprocess.Popen.__init__`, `os.system`, `os.popen`, `os.remove`, `os.unlink`, `shutil.rmtree`.
+  - `docker_backend.py` construit l'image de sandbox depuis `python:3.12-slim` **épinglé par digest** (+ `strace`, `nodejs`, `make`, `curl`, `netcat`, stdlib précompilée, comptes `dev0`…`dev7`), la préchauffe au démarrage, et lance un conteneur jetable par scan : `--init`, `--network none`, `--dns 127.0.0.1`, `--read-only`, `--cap-drop ALL` + `SETUID`/`SETGID`/`KILL`, `no-new-privileges`, `--ipc none`, `--pids-limit 128`, `--memory 512m`, `--cpus 2`, tmpfs `noexec`, aucun montage hôte. Entrée par `stdin`, sortie sur `stdout` encadrée par un nonce.
+  - Un orchestrateur root dans le conteneur lance chaque cible sous son propre uid (`1000 + i`, sans capability) via `setpriv`, sous `strace -f` écrivant dans un FIFO réservé à root. `kernel_trace.TraceParser` analyse ce flux dans le conteneur (exec, connect, noms DNS, canaris, accès aux preuves/hooks, écritures hors espace de travail), avec un quota par type d'événement et un compteur de ce qui est écarté. Les hooks Python envoient leurs événements sur un pipe hérité, vidé en continu par l'orchestrateur.
+  - 4 cibles en parallèle ; si les compteurs cgroup montrent une saturation PID/mémoire, tout est rejoué cible par cible (et la saturation est attribuée au fichier fautif) ; une cible en dépassement de délai est rejouée seule.
+  - `kernel_trace.merge_with_hooks` marque `evasion=True` toute action vue par le noyau mais pas par les hooks d'une cible Python instrumentée.
+  - `detonator.py` construit le plan (au plus 8 cibles : Python, scripts npm d'installation, `Makefile`, shell, JavaScript), choisit le backend (`resolve_backend`, `GITCYBER_SANDBOX` = `auto`/`docker`/`local`, `timeout=4.0s` par cible) et corrèle les événements en findings. En `auto` sans Docker, seuls les dépôts démo sont exécutés (hooks locaux, Python seulement) ; un dépôt GitHub réel n'est pas exécuté.
+  - Le runner relance une cible avec des modules factices si une dépendance tierce manque (Node : préchargement qui remplace les modules absents), pour que la charge placée après les `import` s'exécute.
+  - `sitecustomize_template.py` monkey-patche `builtins.open`, `io.open`, `socket.*`, `urllib.request.urlopen`, `http.client`, `subprocess.Popen`, `os.system`, `os.popen`, `os.remove`, `os.unlink`, `shutil.rmtree`, et installe un audit hook PEP 578 (non désinstallable) couvrant `os.open`, `_socket`, `os.exec*`, `posix_spawn`, `ctypes` et l'introspection `gc`.
 - **Visualisation & Score (`backend/graph_builder.py`, `backend/scoring.py`)** :
   - Génère le diagramme Mermaid `flowchart LR` et calcule un score `0–100` par pénalités plafonnées.
 
@@ -44,15 +47,16 @@ Ce document décrit **factuellement** où en est le code aujourd'hui, ce qui a �
 ## 2. Vérifications réellement exécutées à ce stade
 
 ### A. Suite `pytest` (`python -m pytest -v`)
-**Résultat observé après la dernière modification :** `32 passed in 118.76s` (Python 3.13.1, Windows, Docker disponible). Sans Docker, les 10 tests Docker sont ignorés (`skipped`).
+**Résultat observé après la dernière modification :** `52 passed in 100.66s` (Python 3.13.1, Windows, Docker disponible ; la durée varie de 60 à 210 s selon la charge de Docker Desktop). Sans Docker (client absent du `PATH`) : `29 passed, 23 skipped`.
 
 | Fichier de test | Nb de tests | Ce qui est testé |
 |---|---:|---|
 | `tests/test_api.py` | 3 | `GET /api/health`, `GET /api/demos`, `POST /api/scan` sur les 4 démos, stream SSE sur 1 démo, badge SVG, HTML `/` et `/demo/trojan-base64-exfil` via `TestClient`. |
 | `tests/test_dependency_audit.py` | 1 | Détection de 4 typosquats synthétiques (`reqeusts`, `colourama`, `numppy`, `axois`) et 1 URL `git+http://` (`enable_live_registry=False`). |
-| `tests/test_false_positives.py` | 5 | Non-régression sur 5 extraits synthétiques inspirés des faux positifs trouvés sur les repos trending (Figma `.env`, badge `shields.io` + `.claude/settings.json`, `process.env` JS + commentaire `eval` + `sha256sum`, `numba`/`httpx2`/`qs`/`cypress`, `os.getenv("OPENAI_API_KEY")` + `platform.win32_ver()`). |
+| `tests/test_false_positives.py` | 6 | Non-régression sur 5 extraits synthétiques inspirés des faux positifs trouvés sur les repos trending (Figma `.env`, badge `shields.io` + `.claude/settings.json`, `process.env` JS + commentaire `eval` + `sha256sum`, `numba`/`httpx2`/`qs`/`cypress`, `os.getenv("OPENAI_API_KEY")` + `platform.win32_ver()`, ce dernier détoné sur les backends `local` et `docker`). |
 | `tests/test_graph_and_scoring.py` | 2 | Sanitization de caractères spéciaux Mermaid dans un cas unitaire, calcul de score propre vs menace, rendu SVG badge. |
-| `tests/test_sandbox_detonator.py` | 16 | Démos `trojan-base64-exfil`, `agent-skill-hijack`, `clean-fastapi-starter` et charge après dépendance manquante, sur les backends `local` **et** `docker`. Lecture hôte bloquée (local). **Évasion Docker** par des appels que les hooks ne voient pas : `_socket.connect` brut → `ENETUNREACH` ; uid `65534`, `CapEff=0`, `NoNewPrivs=1` ; écriture `os.open` dans `/usr`, `/etc`, `/root` refusée ; fork bomb plafonnée (126 processus) ; allocation de 900 Mo tuée sans arrêter le scan ; boucle infinie interrompue. Politique : dépôt non fiable sans Docker → non exécuté. |
+| `tests/test_kernel_trace.py` | 6 | Décodage des chaînes `strace` et des requêtes DNS, identification des canaris, extraction d'événements, recollage des appels entrelacés `<unfinished ...>`/`resumed`, quota par type face à une inondation, marquage `evasion` seulement pour une cible Python instrumentée. |
+| `tests/test_sandbox_detonator.py` | 29 | **Démos** sur `local` et `docker` (trojan, hijack, dépôt sain, dépendance manquante) ; `postinstall` npm et `Makefile` tracés jusqu'au `curl` et au nom DNS ; cible Node (lecture `id_rsa`, DNS) et `install.sh` (lecture `.aws/credentials`, `nc`). **Local** : lecture hôte bloquée, contournement `os.open` vu par l'audit hook avec `fichier:ligne`. **Isolation Docker sans hooks** (`instrument=False`) : `_socket.connect` → `ENETUNREACH` + `NET_CONNECT` noyau ; uid `1000`, `CapEff=0`, `NoNewPrivs=1`, compte réel ; écritures `/usr`, `/etc`, `/root` refusées et tracées ; preuves hors d'atteinte (`/sandbox/private`, `/proc/1/fd/1`, `kill(1)`, réécriture des hooks) ; fork bomb plafonnée et attribuée ; 900 Mo tués sans arrêter le scan ; boucle infinie interrompue ; trace seule (canari via `os.open`, DNS, exec). **Inondation + disque plein** : tmpfs rempli puis 20 400 actions de bruit, canari et DNS toujours rapportés, « Kernel Trace Flooded ». **Famine** : fork bomb ou CPU saturé dans une cible n'empêchent pas la charge d'une autre (rejeu seul), pas de rejeu sur un scan sain, uid distinct par cible. **Avec hooks** : `_socket` attribué sans fausse évasion, neutralisation des globals du hook sans effet, `gc.get_objects` bloqué, `_posixsubprocess.fork_exec` (non audité) détecté comme évasion. Politique : dépôt non fiable sans Docker → non exécuté. |
 | `tests/test_semantic_agent.py` | 2 | Détection sur 3 fichiers synthétiques (`SKILL.md`, `AGENTS.md`, `mcp.json`) et 0 alerte sur 2 docs saines (`enable_llm=False`). |
 | `tests/test_static_ast.py` | 3 | Payload Base64 + `subprocess.Popen(shell=True)` + arête d'import, `bytes.fromhex(".env")`, script `postinstall` et `Makefile` avec `curl \| bash`. |
 
@@ -78,18 +82,31 @@ Un échantillon de 10 dépôts publics (jusqu'à 50 fichiers par dépôt, soit 4
 
 Cette section recense les problèmes réels à résoudre avant de considérer GitCyber fiable ou sécurisé.
 
-### 3.1. Isolation de la Canary Sandbox (partiellement résolu)
-**Résolu par le backend Docker** : le blocage ne dépend plus des hooks Python. Réseau absent au niveau noyau, système de fichiers racine en lecture seule, aucune capability, utilisateur non-root, limites mémoire/CPU/PID, aucun fichier ni variable de l'hôte visibles. Les contournements listés auparavant (`os.open`, `_socket`, `ctypes`, `os.exec*`, fork bomb, saturation mémoire) n'atteignent plus l'hôte ; les tests Docker le vérifient.
+### 3.1. Isolation de la Canary Sandbox
 
-**Limites restantes :**
-1. **Preuves contournables, pas l'isolation** : un code qui évite les hooks (`_socket`, `ctypes`, `os.open`) est bloqué mais **n'est pas tracé** ; le rapport peut alors ne rien montrer. Piste : capture noyau (seccomp en mode log, eBPF/`strace`, ou gVisor `runsc --strace`) et faux DNS/HTTP sinkhole sur un réseau interne.
-2. **Journal falsifiable** : le code détoné tourne sous le même uid que l'orchestrateur interne et peut réécrire ou effacer `events.jsonl` (les tests utilisent d'ailleurs ce canal). Le nonce protège seulement le cadrage de `stdout`. Piste : orchestrateur sous un autre uid, ou un conteneur par cible avec journal hors de portée.
-3. **Noyau partagé** : un conteneur standard partage le noyau de l'hôte (VM Linux de Docker Desktop sous Windows). Pour la production, utiliser gVisor (`GITCYBER_DOCKER_RUNTIME=runsc`) ou des MicroVM Firecracker.
-4. **Accès au démon Docker** : le serveur API pilote Docker, ce qui équivaut à des droits root sur l'hôte Docker. Le déployer sur une machine/VM dédiée aux détonations.
-5. **Image non épinglée** : `python:3.12-slim` est référencée par tag, pas par digest.
-6. **Mono-langage** : seuls les `.py` sont détonés ; JS/Shell/`Makefile`/binaires ne sont qu'analysés statiquement.
-7. **Mode local** : `GITCYBER_SANDBOX=local` (et le repli `auto` pour les démos sans Docker) garde l'ancien comportement : hooks Python sur l'hôte, **pas une isolation**.
-8. **Latence** : environ +3 à 4 s par scan pour démarrer le conteneur.
+**Résolu par le backend Docker** : le blocage ne dépend plus des hooks Python. Réseau absent au niveau noyau, système de fichiers racine en lecture seule, aucune capability pour le code détoné, uid non privilégié, limites mémoire/CPU/PID, aucun fichier ni variable de l'hôte visibles.
+
+**Limites de la première version Docker, résolues depuis :**
+1. *Preuves contournables* → trace noyau `strace` de chaque cible (exec, connect, DNS, canaris, écritures) ; toute action que les hooks n'ont pas rapportée est marquée comme évasion. L'audit hook PEP 578 couvre en plus `os.open`, `_socket`, `os.exec*`, `ctypes`.
+2. *Journal falsifiable* → le code ne tourne plus sous l'uid de l'orchestrateur ; la trace passe par un FIFO root-only, les hooks par un pipe vidé en continu. Lecture des preuves, écriture sur `/proc/1/fd/1`, `kill` de l'orchestrateur et réécriture des hooks sont refusés et tracés (tests).
+3. *Noyau partagé* → reste vrai par défaut ; `GITCYBER_DOCKER_RUNTIME=runsc` (gVisor) est prévu mais **non testé ici** (voir résiduel).
+4. *Accès au démon Docker* → `DOCKER_HOST` permet de détoner sur une VM dédiée (`ssh://…`) ; `/api/health` affiche l'hôte utilisé.
+5. *Image non épinglée* → base épinglée par digest, image construite localement et taguée par le hash de son Dockerfile.
+6. *Mono-langage* → scripts npm d'installation, `Makefile`, shell et JavaScript sont détonés et tracés.
+7. *Mode local* → inchangé et documenté comme non isolé ; jamais utilisé pour un dépôt non fiable sauf `GITCYBER_SANDBOX=local` explicite.
+8. *Latence* → stdlib précompilée dans l'image (sans les `.pyc`, chaque cible coûtait ~0,55 s en système de fichiers en lecture seule, contre ~0,13 s avec), cibles en parallèle : ~1,5 à 4,5 s par scan démo complet, dont ~0,9 s de démarrage du conteneur.
+
+Défauts trouvés et corrigés pendant ce travail : les orphelins d'une fork bomb restaient zombies sous l'orchestrateur PID 1 et bloquaient les cibles suivantes (corrigé par `--init`) ; un plafond de lignes de trace permettait d'enterrer une preuve sous du bruit, et la trace sur le tmpfs partagé pouvait être coupée en le remplissant (corrigé par le FIFO et les quotas par type).
+
+**Limites résiduelles (assumées) :**
+1. **Détection de la sandbox** : un code peut se savoir observé (`TracerPid` non nul, pas de réseau, hostname `sandbox`, uid `1000`, canaris trop parfaits) et rester inerte. Aucune exécution dynamique ne règle ce point ; l'analyse statique reste la parade.
+2. **Couverture d'exécution** : seules 8 cibles, 4 s chacune, sans arguments ni interaction. Une charge conditionnée (date, variable, argument, délai) ne se déclenche pas.
+3. **Pas de sinkhole TCP/HTTP** : la destination (`IP:port`) et les noms DNS sont vus, mais pas le contenu d'une requête TCP (la connexion échoue avant). Le contenu HTTP n'est vu que via les hooks Python.
+4. **Canal des hooks** : le code détoné possède son descripteur d'événements ; il peut le fermer ou y écrire de faux événements. La trace noyau reste intacte, et une action tracée mais non rapportée est signalée comme évasion.
+5. **Inondation d'un même type** : un code peut noyer sa vraie destination parmi des milliers de requêtes DNS (ou exec) distinctes ; la preuve peut alors être écartée, mais l'inondation est signalée et les actions restantes suffisent au verdict.
+6. **Orchestrateur root** dans le conteneur avec `SETUID`/`SETGID`/`KILL` : une élévation de privilèges noyau dans le conteneur lui donnerait ces capacités (toujours sans réseau ni montage).
+7. **Noyau partagé** sans gVisor : une faille noyau atteint la VM Docker. gVisor n'a pas été testé ici ; `strace` y fonctionne peut-être en mode dégradé (le rapport indique alors « Kernel Trace Unavailable »).
+8. **Démon Docker** : le serveur API reste équivalent à root sur l'hôte Docker qu'il pilote ; en production, `DOCKER_HOST` vers une VM dédiée est indispensable.
 
 ### 3.2. Limites et contournements des analyseurs statiques et sémantiques
 1. **AST Python (`static_ast.py`)** :
@@ -109,11 +126,11 @@ Cette section recense les problèmes réels à résoudre avant de considérer Gi
    - `_optional_llm_audit()` est non vérifié en conditions réelles, n'a aucune validation stricte contre les hallucinations/prompt-injections dans sa propre réponse, et ne réalise pas de véritable test comportemental avec canaris face à un agent LLM.
 
 ### 3.3. Faiblesses majeures de la suite de tests actuelle (Point clé pour le repreneur)
-Les **20 tests actuels passent**, mais ils donnent une **fausse impression de complétude** :
+Les **52 tests actuels passent**. Ceux de la sandbox sont désormais adversariaux (évasion, falsification, famine, inondation), mais le reste de la suite donne encore une **fausse impression de complétude** :
 1. **Biais de confirmation** : la majorité des tests vérifient des chaînes synthétiques écrites en même temps que les règles et les 4 démos conçues pour passer ces règles.
 2. **Absence de tests adversariaux (évasion & sécurité)** :
-   - Aucun test ne vérifie qu'un script utilisant `os.open`, `_io.open`, `ctypes`, `_socket`, `getattr`, `os.execv`, ou des imports dynamiques est bloqué. (Aujourd'hui, ces tests échoueraient et révéleraient les contournements.)
-   - Aucun test sur les attaques de déni de service dans la sandbox (boucles infinies imbriquées, allocation mémoire massive, création de milliers de fichiers dans `repo_dir`).
+   - *Sandbox : traité* (voir `tests/test_sandbox_detonator.py`). Il manque encore des tests d'évasion par `ctypes` appelant directement `libc` (vu comme `NATIVE_CODE`, non testé de bout en bout) et par binaires statiques.
+   - Aucun test adversarial sur l'analyse statique et sémantique (obfuscation, encodages, langues).
    - Aucun test contre la traversée de chemin sur l'API ou sur `demo_repos` / `github_ingestor` avec des réponses GitHub API malformées/piégées (mock HTTP manquant).
 3. **Absence de corpus réaliste indépendant** :
    - Le benchmark sur les 10 dépôts trending n'a vérifié que les faux positifs (taux de faux positifs), **pas** la sensibilité sur de vrais malwares open-source neutralisés (taux de faux négatifs / rappel).
@@ -126,6 +143,6 @@ Les **20 tests actuels passent**, mais ils donnent une **fausse impression de co
 
 ## 4. État opérationnel & hygiène du workspace
 
-- `python -m pytest -v` passe à `32/32` avec Docker (`22 passed, 10 skipped` sans Docker).
+- `python -m pytest -v` passe à `52/52` avec Docker (`29 passed, 23 skipped` sans Docker). L'image `gitcyber-sandbox:<hash>` est construite au premier démarrage (~1 min).
 - Un serveur Uvicorn local a été lancé pendant la session précédente sur `127.0.0.1:8000` (à arrêter/relancer selon votre environnement).
 - Les données cachées des 10 dépôts trending utilisés pour mesurer les faux positifs ont été enregistrées hors du code source dans le dossier scratch de la session (`C:\Users\Yassine\.gemini\antigravity\brain\28c9a0d7-093c-4366-9d4f-68b9d5fa1e5f\scratch\trending_repos.json`) et ne polluent pas le dépôt projet.
