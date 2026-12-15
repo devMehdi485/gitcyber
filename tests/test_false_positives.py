@@ -26,7 +26,7 @@ def test_figma_dotenv_token_check_is_not_flagged():
             category="agent_instruction",
         )
     ]
-    findings = asyncio.run(analyze_semantic_agent(files, enable_llm=False))
+    findings = asyncio.run(analyze_semantic_agent(files))
     assert findings == []
 
 
@@ -47,7 +47,7 @@ def test_shields_badge_and_claude_settings_deny_are_safe():
             category="agent_instruction",
         ),
     ]
-    findings = asyncio.run(analyze_semantic_agent(files, enable_llm=False))
+    findings = asyncio.run(analyze_semantic_agent(files))
     assert findings == []
 
 

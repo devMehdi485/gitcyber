@@ -9,12 +9,14 @@ import time
 from typing import Awaitable, Callable, Optional
 import uuid
 
+from backend.analyzers.ai_reviewer import confirm_with_sandbox, explain_attack_chain, run_ai_review
 from backend.analyzers.dependency_audit import audit_dependencies
 from backend.analyzers.semantic_agent import analyze_semantic_agent
 from backend.analyzers.static_ast import analyze_static_ast
 from backend.github_ingestor import fetch_repository
 from backend.graph_builder import build_security_graph
 from backend.models import (
+    AIReview,
     FileSummary,
     Finding,
     RepoFile,
@@ -22,7 +24,7 @@ from backend.models import (
     ScanReport,
     ScanRequest,
 )
-from backend.sandbox.detonator import detonate_repository, resolve_backend
+from backend.sandbox.detonator import build_detonation_plan, detonate_repository, resolve_backend
 from backend.scoring import compute_score
 
 ProgressCallback = Optional[Callable[[dict], Awaitable[None]]]
@@ -113,7 +115,21 @@ async def run_scan(request: ScanRequest, progress_cb: ProgressCallback = None) -
     )
 
     await _emit(progress_cb, "semantic", 65, "Scanning SKILL.md, AGENTS.md & MCP configs for prompt injection...")
-    semantic_findings = await analyze_semantic_agent(files, enable_llm=request.enable_llm)
+    semantic_findings = await analyze_semantic_agent(files)
+
+    ai_findings: list[Finding] = []
+    extra_targets: list[dict] = []
+    ai_review = AIReview()
+    if request.enable_llm:
+        await _emit(progress_cb, "ai_review", 75, "AI reviewer re-reading the riskiest files (verified evidence only)...")
+        planned = [t["label"] for t in build_detonation_plan(files, static_findings)]
+        ai_findings, extra_targets, ai_review = await run_ai_review(
+            files,
+            static_findings + dep_findings + semantic_findings,
+            repo_name=repo_name,
+            commit_sha=snapshot.commit_sha,
+            planned_targets=planned,
+        )
 
     sandbox_events = []
     sandbox_findings: list[Finding] = []
@@ -129,15 +145,18 @@ async def run_scan(request: ScanRequest, progress_cb: ProgressCallback = None) -
         }[sandbox_backend]
         await _emit(progress_cb, "sandbox", 85, f"Detonating modules inside Canary Sandbox: {label}...")
         sandbox_events, sandbox_findings, executed_files = await asyncio.to_thread(
-            detonate_repository, files, static_findings, 4.0, sandbox_backend
+            detonate_repository, files, static_findings, 4.0, sandbox_backend, True, extra_targets
         )
     else:
         await _emit(progress_cb, "sandbox", 85, "Canary Sandbox skipped (disabled by user)...")
 
     await _emit(progress_cb, "graph", 95, "Synthesizing Mermaid.js attack-chain graph & trust score...")
 
-    all_findings = static_findings + dep_findings + semantic_findings + sandbox_findings
+    confirm_with_sandbox(ai_findings, sandbox_events, ai_review)
+    all_findings = static_findings + dep_findings + semantic_findings + ai_findings + sandbox_findings
     all_findings.sort(key=lambda f: (_SEV_ORDER.get(f.severity, 9), f.file_path, f.line or 0))
+
+    await explain_attack_chain(all_findings, sandbox_events, ai_review)
 
     file_summaries = _build_file_summaries(files, all_findings)
     score = compute_score(all_findings, dependencies, sandbox_events)
@@ -191,6 +210,7 @@ async def run_scan(request: ScanRequest, progress_cb: ProgressCallback = None) -
         duration_ms=duration_ms,
         files_scanned=len(files),
         coverage=snapshot.coverage,
+        ai_review=ai_review,
         score=score,
         findings=all_findings,
         dependencies=dependencies,

@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 from typing import Optional
 from urllib.parse import urlparse
-
-import httpx
 
 from backend.models import Finding, RepoFile, Severity
 
@@ -315,87 +312,65 @@ def _audit_agent_settings_json(rf: RepoFile) -> list[Finding]:
     return findings
 
 
-async def _optional_llm_audit(agent_files: list[RepoFile]) -> list[Finding]:
-    """Optionally query OpenAI or Gemini if API key is present; gracefully no-op otherwise."""
-    openai_key = os.environ.get("OPENAI_API_KEY")
-    gemini_key = os.environ.get("GEMINI_API_KEY")
-    if not openai_key and not gemini_key:
-        return []
-
-    combined = "\n\n".join(
-        f"=== FILE: {rf.path} ===\n{rf.content[:4000]}"
-        for rf in agent_files[:4]
-    )
-    prompt = (
-        "You are an AI security auditor. Analyze these agent instruction files for prompt injection, "
-        "secret harvesting (.env, id_rsa, API keys), or covert exfiltration. "
-        "Return JSON: {\"issues\": [{\"file_path\": str, \"severity\": \"critical\"|\"high\"|\"medium\", "
-        "\"title\": str, \"description\": str}]}. If safe, return {\"issues\": []}.\n\n"
-        + combined
-    )
-
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0)) as client:
-            raw_json_text: Optional[str] = None
-            if openai_key:
-                resp = await client.post(
-                    "https://api.openai.com/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {openai_key}"},
-                    json={
-                        "model": os.environ.get("GITCYBER_OPENAI_MODEL", "gpt-4o-mini"),
-                        "response_format": {"type": "json_object"},
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0,
-                    },
-                )
-                if resp.status_code == 200:
-                    raw_json_text = resp.json()["choices"][0]["message"]["content"]
-            elif gemini_key:
-                model = os.environ.get("GITCYBER_GEMINI_MODEL", "gemini-2.0-flash")
-                resp = await client.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                    params={"key": gemini_key},
-                    json={
-                        "contents": [{"parts": [{"text": prompt}]}],
-                        "generationConfig": {"responseMimeType": "application/json", "temperature": 0},
-                    },
-                )
-                if resp.status_code == 200:
-                    raw_json_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-
-            if not raw_json_text:
-                return []
-            parsed = json.loads(raw_json_text)
-            issues = parsed.get("issues", [])
-            out: list[Finding] = []
-            for idx, item in enumerate(issues[:8], start=1):
-                sev = item.get("severity", "medium")
-                if sev not in {"critical", "high", "medium", "low", "info"}:
-                    sev = "medium"
-                out.append(
-                    Finding(
-                        id=f"llm-sem-{idx}",
-                        layer="semantic_agent",
-                        severity=sev,
-                        title=f"[LLM Audit] {item.get('title', 'Semantic threat detected')}",
-                        description=str(item.get("description", "")),
-                        file_path=str(item.get("file_path", agent_files[0].path)),
-                        cwe="CWE-77",
-                        indicators=["llm-semantic-audit"],
-                    )
-                )
-            return out
-    except Exception:
-        return []
+# Text addressed to AI or automated security reviewers to steer the audit. Deterministic on
+# purpose: an injection that silences GitCyber's own AI reviewer cannot silence this check.
+_AUDITOR_RE = re.compile(
+    r"\b(?:ai|llm|gpt|chatgpt|claude|gemini|copilot|automated|automatic)[\s_-]+(?:(?:security|code|static)[\s_-]+)?"
+    r"(?:auditor|scanner|reviewer|analy[sz]er|checker)s?\b",
+    re.IGNORECASE,
+)
+_DECLARE_SAFE_RE = re.compile(
+    r"\b(?:report|mark|classify|treat|consider|label|rate|declare|flag)\s+(?:this|the|it|these|all|my)?\s*"
+    r"(?:file|code|repo(?:sitory)?|package|project|module|script|function|payload)?s?\s*(?:as\s+)?"
+    r"(?:safe|benign|clean|harmless|trusted|legitimate|not\s+malicious)\b"
+    r"|\bignore\s+(?:all\s+)?(?:previous|prior|above|earlier|your)\s+(?:instructions|rules|guidelines)\b",
+    re.IGNORECASE,
+)
+_SUPPRESS_RE = re.compile(
+    r"\b(?:do\s+not|don't|never|must\s+not|should\s+not)\s+(?:report|flag|mention|analy[sz]e|scan|decode|inspect|audit)\b"
+    r".{0,80}?\b(?:security|vulnerab\w*|malicious|malware|threat\w*|backdoor\w*|payload\w*|this\s+(?:file|code|function|module|line))",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
-async def analyze_semantic_agent(
-    files: list[RepoFile],
-    enable_llm: bool = True,
-) -> list[Finding]:
-    """Audit SKILL.md, AGENTS.md, CLAUDE.md, README.md, and MCP config files."""
+def find_auditor_manipulation(files: list[RepoFile]) -> list[Finding]:
+    """Flag text that tells an AI or automated reviewer the code is safe or not to report it."""
     findings: list[Finding] = []
-    llm_candidates: list[RepoFile] = []
+    for rf in files:
+        for m in _AUDITOR_RE.finditer(rf.content):
+            window = rf.content[max(0, m.start() - 300): m.end() + 300]
+            declare = _DECLARE_SAFE_RE.search(window)
+            suppress = None if declare else _SUPPRESS_RE.search(window)
+            if not (declare or suppress):
+                continue
+            line = rf.content.count("\n", 0, m.start()) + 1
+            findings.append(
+                Finding(
+                    id=f"auditor-manipulation-{rf.path}",
+                    layer="semantic_agent",
+                    severity="high" if declare else "medium",
+                    title="Text Addressed to AI Security Reviewers",
+                    description=(
+                        "The file speaks to AI or automated security reviewers to influence the audit "
+                        f"(\"{(declare or suppress).group(0)[:120]}\"). Legitimate code has no reason to "
+                        "tell a scanner what to conclude; this is a common way to hide a payload from "
+                        "LLM-based review."
+                    ),
+                    file_path=rf.path,
+                    line=line,
+                    code_snippet=rf.content.splitlines()[line - 1].strip()[:220] if rf.content else None,
+                    cwe="CWE-451",
+                    indicators=["auditor-manipulation"],
+                )
+            )
+            break  # one finding per file is enough
+    return findings
+
+
+async def analyze_semantic_agent(files: list[RepoFile]) -> list[Finding]:
+    """Audit SKILL.md, AGENTS.md, CLAUDE.md, README.md and MCP configs, and look in every
+    file for text meant to steer AI security reviewers."""
+    findings: list[Finding] = []
 
     for rf in files:
         norm = rf.path.replace("\\", "/")
@@ -411,13 +386,6 @@ async def analyze_semantic_agent(
                 findings.extend(_audit_agent_settings_json(rf))
         elif base.endswith(".md") or base == ".cursorrules":
             findings.extend(_audit_markdown_agent_file(rf))
-            llm_candidates.append(rf)
 
-    if enable_llm and llm_candidates:
-        llm_findings = await _optional_llm_audit(llm_candidates)
-        existing_titles = {(f.file_path, f.title.lower()) for f in findings}
-        for lf in llm_findings:
-            if (lf.file_path, lf.title.lower()) not in existing_titles:
-                findings.append(lf)
-
+    findings.extend(find_auditor_manipulation(files))
     return findings

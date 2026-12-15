@@ -13,6 +13,7 @@ const I18N = {
     kpi_deps: "Supply-Chain",
     kpi_agent: "Audit Agent",
     kpi_sandbox: "Canary Sandbox",
+    kpi_ai: "Revue IA",
     graph_title: "Graphe d'Architecture Sécuritaire & Chaîne d'Attaque (Mermaid.js)",
   },
   en: {
@@ -27,6 +28,7 @@ const I18N = {
     kpi_deps: "Supply-Chain",
     kpi_agent: "Agent Audit",
     kpi_sandbox: "Canary Sandbox",
+    kpi_ai: "AI Review",
     graph_title: "Security Architecture & Attack-Chain Graph (Mermaid.js)",
   },
 };
@@ -85,7 +87,7 @@ function updateProgress(stage, percent, message) {
   document.getElementById("progress-pct").textContent = `${percent}%`;
   document.getElementById("progress-bar").style.width = `${percent}%`;
 
-  const order = ["ingestion", "static_ast", "dependencies", "semantic", "sandbox", "graph"];
+  const order = ["ingestion", "static_ast", "dependencies", "semantic", "ai_review", "sandbox", "graph"];
   const curIdx = order.indexOf(stage);
   document.querySelectorAll(".stage-pill").forEach((pill) => {
     const pStage = pill.getAttribute("data-stage");
@@ -294,6 +296,9 @@ function renderReport(report) {
   document.getElementById("kpi-deps").textContent = `-${report.score.dependency_penalty}`;
   document.getElementById("kpi-semantic").textContent = `-${report.score.semantic_penalty}`;
   document.getElementById("kpi-sandbox").textContent = `-${report.score.sandbox_penalty}`;
+  const ai = report.ai_review || { status: "disabled" };
+  document.getElementById("kpi-ai").textContent = ai.status === "completed" ? `-${report.score.ai_penalty || 0}` : "—";
+  document.getElementById("kpi-ai-status").textContent = ai.status === "completed" ? "penalty (max 30)" : AI_STATUS[ai.status] || ai.status;
 
   // Tab Counts
   const agentFindings = report.findings.filter((f) => f.layer === "semantic_agent");
@@ -302,12 +307,15 @@ function renderReport(report) {
   document.getElementById("cnt-deps").textContent = String(report.dependencies.length);
   document.getElementById("cnt-agent").textContent = String(agentFindings.length);
   document.getElementById("cnt-files").textContent = String(report.files.length);
+  const aiFindings = report.findings.filter((f) => f.layer === "ai_review");
+  document.getElementById("cnt-ai").textContent = String(aiFindings.length);
 
   renderMermaidGraph(report.mermaid_code);
   renderSandboxTab(report);
   renderFindingsTab(report.findings);
   renderDepsTab(report.dependencies);
   renderAgentTab(agentFindings);
+  renderAiTab(report, aiFindings);
   renderFilesTab(report.files);
   renderBadgeTab(report);
 }
@@ -399,8 +407,10 @@ function renderFindingsTab(findings) {
     return;
   }
 
-  el.innerHTML = findings
-    .map((f) => {
+  el.innerHTML = findings.map(findingCard).join("");
+}
+
+function findingCard(f) {
       const decodedHtml = f.decoded_payload
         ? `<div class="mt-2.5 rounded-lg border border-amber-500/40 bg-amber-950/25 p-3">
              <div class="text-[10px] font-bold uppercase tracking-wider text-amber-300 mb-1">Decoded Obfuscated Payload</div>
@@ -419,6 +429,7 @@ function renderFindingsTab(findings) {
               ${severityBadge(f.severity)}
               <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300">${escapeHtml(f.layer)}</span>
               ${f.cwe ? `<span class="text-[10px] font-mono text-slate-500">${escapeHtml(f.cwe)}</span>` : ""}
+              ${(f.indicators || []).includes("confirmed-by-sandbox") ? `<span class="text-[10px] font-mono px-2 py-0.5 rounded border border-red-500/40 text-red-300">confirmed by sandbox</span>` : ""}
             </div>
             <span class="font-mono text-xs text-cyan-400">${escapeHtml(f.file_path)}${f.line ? ":" + f.line : ""}</span>
           </div>
@@ -428,8 +439,56 @@ function renderFindingsTab(findings) {
           ${decodedHtml}
         </div>
       `;
-    })
-    .join("");
+}
+
+const AI_STATUS = {
+  disabled: "disabled",
+  no_provider: "no API key",
+  completed: "completed",
+  incomplete: "no answer",
+  failed: "failed",
+};
+
+function renderAiTab(report, aiFindings) {
+  const el = document.getElementById("tab-ai");
+  const ai = report.ai_review || { status: "disabled" };
+  const statusCls = ai.status === "completed" ? "text-emerald-300 border-emerald-500/40" : "text-amber-300 border-amber-500/40";
+  const stat = (label, value) => `<div><span class="text-slate-500">${label}:</span> <span class="text-slate-200">${escapeHtml(String(value))}</span></div>`;
+  const header = `
+    <div class="rounded-xl bg-[#050810] border border-slate-800 p-3.5 space-y-2 text-xs font-mono">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-slate-400">AI reviewer:</span>
+        <span class="px-1.5 py-0.5 rounded border ${statusCls}">${escapeHtml(AI_STATUS[ai.status] || ai.status)}</span>
+        ${ai.provider ? `<span class="text-slate-400">${escapeHtml(ai.provider)} · ${escapeHtml(ai.model || "")}</span>` : ""}
+      </div>
+      ${ai.note ? `<div class="text-amber-300">${escapeHtml(ai.note)}</div>` : ""}
+      <div class="flex flex-wrap gap-x-5 gap-y-1">
+        ${stat("Steps", ai.steps || 0)}${stat("Tool calls", ai.tool_calls || 0)}
+        ${stat("Tokens in/out", `${ai.input_tokens || 0}/${ai.output_tokens || 0}`)}
+        ${stat("Accepted", ai.findings_accepted || 0)}${stat("Rejected", ai.findings_rejected || 0)}
+        ${stat("Confirmed by sandbox", (ai.confirmed_findings || []).length)}
+      </div>
+      ${(ai.detonation_requests || []).length
+        ? `<div><span class="text-slate-400">Extra sandbox targets requested:</span> ${ai.detonation_requests.map((p) => `<code class="px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300">${escapeHtml(p)}</code>`).join(" ")}</div>`
+        : ""}
+      <div class="text-[11px] text-slate-500 font-sans">The AI can only add findings, each backed by text verified in the file; it cannot clear or downgrade anything, and its penalty is capped at 30 points.</div>
+    </div>`;
+  const chain = ai.attack_chain
+    ? `<div class="rounded-xl border border-purple-500/30 bg-purple-950/20 p-4 space-y-1.5">
+         <div class="text-[10px] font-bold uppercase tracking-wider text-purple-300">Attack chain (AI-written summary of the verified evidence)</div>
+         <p class="text-xs text-slate-200 leading-relaxed">${escapeHtml(ai.attack_chain)}</p>
+       </div>`
+    : "";
+  const list = aiFindings.length
+    ? aiFindings.map(findingCard).join("")
+    : `<div class="rounded-xl border border-slate-800 bg-[#070b14] p-4 text-xs text-slate-400">${ai.status === "completed" ? "The AI reviewer reported nothing beyond the other layers." : "No AI findings."}</div>`;
+  const rejected = (ai.rejections || []).length
+    ? `<details class="rounded-xl border border-slate-800 bg-[#070b14] p-3 text-xs text-slate-400">
+         <summary class="cursor-pointer">Discarded AI claims (${ai.rejections.length})</summary>
+         <ul class="mt-2 space-y-1 font-mono">${ai.rejections.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul>
+       </details>`
+    : "";
+  el.innerHTML = header + chain + list + rejected;
 }
 
 function renderDepsTab(deps) {

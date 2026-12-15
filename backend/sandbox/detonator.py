@@ -128,6 +128,26 @@ def build_detonation_plan(
     return [e[1] for e in entries[:max_targets]]
 
 
+MAX_EXTRA_TARGETS = 3
+_EXTRA_KINDS = {"python": "python", "shell": "shell", "javascript": "node"}
+
+
+def merge_extra_targets(plan: list[dict], files: list[RepoFile], extra: list[dict]) -> list[dict]:
+    """Validate extra targets against the snapshot and drop those already planned."""
+    by_path = {_norm_path(f.path): f for f in files}
+    planned = {(t["kind"], t["path"]) for t in plan}
+    added: list[dict] = []
+    for t in extra:
+        path = _norm_path(str(t.get("path", "")))
+        rf = by_path.get(path)
+        kind = _EXTRA_KINDS.get(rf.language) if rf else None
+        if not kind or (kind, path) in planned or len(added) >= MAX_EXTRA_TARGETS:
+            continue
+        planned.add((kind, path))
+        added.append({"kind": kind, "path": path, "label": path})
+    return added
+
+
 def _safe_write_repo_files(repo_dir: Path, files: list[RepoFile]) -> None:
     repo_root = repo_dir.resolve()
     for rf in files:
@@ -473,14 +493,17 @@ def detonate_repository(
     timeout_per_file: float = 4.0,
     backend: Optional[SandboxBackend] = None,
     instrument: bool = True,
+    extra_targets: Optional[list[dict]] = None,
 ) -> tuple[list[SandboxEvent], list[Finding], list[str]]:
     """Execute the highest-priority targets inside the Canary Sandbox.
 
     `backend` defaults to `resolve_backend(trusted=False)`, i.e. Docker or nothing.
     `instrument=False` (Docker only) skips the Python hooks so that tests can check that
     the kernel trace alone still records what the code did.
+    `extra_targets` (from the AI reviewer) run in addition to the plan, never instead of it.
     """
     plan = build_detonation_plan(files, static_findings)
+    plan += merge_extra_targets(plan, files, extra_targets or [])
     if not plan:
         return [], [], []
 

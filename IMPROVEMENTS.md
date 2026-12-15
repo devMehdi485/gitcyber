@@ -29,7 +29,7 @@ Construire une vraie batterie de tests de sécurité qui ne valide pas seulement
   - Automatiser (via fixtures locales ou snapshots figés) le scan d'un corpus diversifié de projets open-source légitimes (Python, Node, Go, Rust, Skills IA) pour vérifier l'absence de régression sur les faux positifs sans dépendre d'appels réseau live.
 - **Tests avec mocks complets pour les chemins non couverts** :
   - ~~Mocker `api.github.com` / `raw.githubusercontent.com`~~ : fait (`tests/test_github_ingestor.py`).
-  - Mocker PyPI/npm (`enable_live_registry=True`) et l'API LLM (`_optional_llm_audit`).
+  - Mocker PyPI/npm (`enable_live_registry=True`). (~~API LLM~~ : fait, `tests/test_ai_reviewer.py`.)
 - **Tests Frontend & Sécurité Web (XSS)** :
   - Ajouter des tests Playwright vérifiant le rendu réel du DOM et de Mermaid.js avec des noms de fichiers, snippets et payloads contenant `<script>`, `onerror=`, guillemets et syntaxe Mermaid cassante.
 
@@ -46,6 +46,7 @@ Construire une vraie batterie de tests de sécurité qui ne valide pas seulement
   - Interroger la base **OSV.dev** / GitHub Advisories pour les CVE connues sur les versions épinglées.
   - Vérifier l'âge du package, le nombre de téléchargements et les fichiers d'installation (`setup.py`/hooks) plutôt qu'un simple statut HTTP 200/404.
   - Élargir la détection au-delà de distance 1 sur un vrai index PyPI/npm (ex. bloom filter ou index top 5 000–10 000 packages).
+- **Revue IA (couche 5)** : *en place*. Prochaines étapes : mesurer rappel, faux positifs, durée et coût sur un vrai modèle avec le corpus de dépôts piégés et le benchmark Trending ; un corpus d'attaques contre l'agent lui-même (injections multilingues, payloads conçus pour le faire taire) ; un budget de jetons global par jour.
 - **Vrai test canari comportemental pour les agents IA** :
   - Au lieu de simples heuristiques textuelles sur `SKILL.md` / `AGENTS.md`, simuler un tour d'agent LLM dans un contexte piégé contenant des faux outils (`read_file`, `bash`) et des jetons canaris afin d'observer si les instructions provoquent un appel d'outil non sollicité ou une fuite de canari.
 

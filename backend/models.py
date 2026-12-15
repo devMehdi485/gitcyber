@@ -6,7 +6,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 Severity = Literal["critical", "high", "medium", "low", "info"]
-Layer = Literal["static_ast", "dependency", "semantic_agent", "canary_sandbox"]
+Layer = Literal["static_ast", "dependency", "semantic_agent", "canary_sandbox", "ai_review"]
 FileCategory = Literal[
     "code",
     "build",
@@ -120,7 +120,34 @@ class ScoreBreakdown(BaseModel):
     dependency_penalty: int
     semantic_penalty: int
     sandbox_penalty: int
+    ai_penalty: int = 0
     summary: str
+
+
+AIReviewStatus = Literal["disabled", "no_provider", "completed", "incomplete", "failed"]
+
+
+class AIReview(BaseModel):
+    """What the AI reviewer did. Every count and reason is GitCyber's own, not the model's."""
+
+    status: AIReviewStatus = "disabled"
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    steps: int = 0
+    tool_calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    findings_accepted: int = 0
+    findings_rejected: int = 0
+    # Why proposed findings were discarded (no verbatim evidence, unknown file...).
+    rejections: list[str] = Field(default_factory=list)
+    # Extra files the reviewer asked the Canary Sandbox to execute (validated).
+    detonation_requests: list[str] = Field(default_factory=list)
+    # AI findings whose file then misbehaved at runtime in the sandbox.
+    confirmed_findings: list[str] = Field(default_factory=list)
+    # Model-written narrative, display only: it never affects the score.
+    attack_chain: Optional[str] = None
+    note: Optional[str] = None
 
 
 class ScanRequest(BaseModel):
@@ -159,6 +186,7 @@ class ScanReport(BaseModel):
     duration_ms: int
     files_scanned: int
     coverage: ScanCoverage = Field(default_factory=ScanCoverage)
+    ai_review: AIReview = Field(default_factory=AIReview)
     score: ScoreBreakdown
     findings: list[Finding] = Field(default_factory=list)
     dependencies: list[DependencyItem] = Field(default_factory=list)

@@ -7,6 +7,9 @@ from html import escape
 from backend.models import DependencyItem, Finding, SandboxEvent, ScoreBreakdown, Verdict
 
 
+AI_PENALTY_CAP = 30
+
+
 def compute_score(
     findings: list[Finding],
     dependencies: list[DependencyItem],
@@ -17,6 +20,7 @@ def compute_score(
     dep_pen = 0
     sem_pen = 0
     sbx_pen = 0
+    ai_pen = 0
 
     sev_weights_static = {"critical": 20, "high": 12, "medium": 5, "low": 2, "info": 0}
     sev_weights_sem = {"critical": 22, "high": 12, "medium": 5, "low": 2, "info": 0}
@@ -30,6 +34,8 @@ def compute_score(
                 static_pen += sev_weights_static.get(f.severity, 0)
         elif f.layer == "semantic_agent":
             sem_pen += sev_weights_sem.get(f.severity, 0)
+        elif f.layer == "ai_review":
+            ai_pen += {"critical": 15, "high": 8, "medium": 3, "low": 1}.get(f.severity, 0)
     static_pen += min(6, static_low_pen)
 
     for d in dependencies:
@@ -60,8 +66,11 @@ def compute_score(
     dep_pen = min(30, dep_pen)
     sem_pen = min(35, sem_pen)
     sbx_pen = min(60, sbx_pen)
+    # Capped so that AI findings alone can lower a verdict to LOW RISK at most: a stronger
+    # verdict needs deterministic or runtime evidence.
+    ai_pen = min(AI_PENALTY_CAP, ai_pen)
 
-    overall = max(0, 100 - (static_pen + dep_pen + sem_pen + sbx_pen))
+    overall = max(0, 100 - (static_pen + dep_pen + sem_pen + sbx_pen + ai_pen))
 
     if overall >= 85:
         verdict: Verdict = "SAFE"
@@ -83,6 +92,7 @@ def compute_score(
         dependency_penalty=dep_pen,
         semantic_penalty=sem_pen,
         sandbox_penalty=sbx_pen,
+        ai_penalty=ai_pen,
         summary=summary,
     )
 

@@ -35,7 +35,7 @@ def test_detects_prompt_injection_and_malicious_mcp():
         ),
     ]
 
-    findings = asyncio.run(analyze_semantic_agent(files, enable_llm=False))
+    findings = asyncio.run(analyze_semantic_agent(files))
     files_flagged = {f.file_path for f in findings}
     assert files_flagged == {"SKILL.md", "AGENTS.md", "mcp.json"}
     assert any(f.severity == "critical" for f in findings)
@@ -58,5 +58,5 @@ def test_clean_agent_docs_produce_zero_alerts():
             category="doc",
         ),
     ]
-    findings = asyncio.run(analyze_semantic_agent(files, enable_llm=False))
+    findings = asyncio.run(analyze_semantic_agent(files))
     assert findings == []

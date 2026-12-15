@@ -25,7 +25,8 @@ Ce document décrit **factuellement** où en est le code aujourd'hui, ce qui a �
   - Option `enable_live_registry` vérifiant uniquement si PyPI/npm répond HTTP `200` ou `404`.
 - **Couche 3 — Audit sémantique (`backend/analyzers/semantic_agent.py`)** :
   - Règles regex/JSON sur `SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `README.md`, `.cursorrules`, `mcp.json`, `.mcp.json`, `.claude/settings.json`.
-  - Appel LLM optionnel (OpenAI/Gemini) présent dans le code (`_optional_llm_audit`), **non testé en réel** faute de clé API dans l'environnement lors des tests.
+  - Détecteur déterministe, sur tous les fichiers, des textes adressés aux auditeurs IA pour influencer l'audit (`find_auditor_manipulation`).
+- **Couche 5 — Revue IA (`backend/analyzers/ai_reviewer.py`, `backend/llm_client.py`)** : agent LLM (OpenAI ou compatible, Gemini) à outils en lecture seule (`read_file`, `search` littéral, `decode`), contenu du dépôt encadré par un nonce, alertes retenues seulement si l'extrait cité est vérifié dans le fichier, ajout seulement, pénalité plafonnée à 30, jusqu'à 3 cibles de détonation supplémentaires, confirmation par la sandbox, résumé de la chaîne d'attaque. Bornes : 6 tours, 16 appels d'outil, 300 000 caractères, 90 s. **Testé uniquement avec un modèle simulé** : aucun appel réel à OpenAI ou Gemini n'a été fait faute de clé.
 - **Couche 2 — Canary Sandbox (`backend/sandbox/`)** :
   - `canary.py` génère des jetons canaris jetables (`.env`, `.ssh/id_rsa`, `.aws/credentials`) sans toucher au disque (`generate_canary_material`), ou les écrit dans un dossier temporaire pour le mode local.
   - `docker_backend.py` construit l'image de sandbox depuis `python:3.12-slim` **épinglé par digest** (+ `strace`, `nodejs`, `make`, `curl`, `netcat`, stdlib précompilée, comptes `dev0`…`dev7`), la préchauffe au démarrage, et lance un conteneur jetable par scan : `--init`, `--network none`, `--dns 127.0.0.1`, `--read-only`, `--cap-drop ALL` + `SETUID`/`SETGID`/`KILL`, `no-new-privileges`, `--ipc none`, `--pids-limit 128`, `--memory 512m`, `--cpus 2`, tmpfs `noexec`, aucun montage hôte. Entrée par `stdin`, sortie sur `stdout` encadrée par un nonce.
@@ -47,7 +48,7 @@ Ce document décrit **factuellement** où en est le code aujourd'hui, ce qui a �
 ## 2. Vérifications réellement exécutées à ce stade
 
 ### A. Suite `pytest` (`python -m pytest -v`)
-**Résultat observé après la dernière modification :** `92 passed in 79.39s` (Python 3.13.1, Windows, Docker disponible ; la durée varie de 60 à 210 s selon la charge de Docker Desktop). Sans Docker (client absent du `PATH`) : `69 passed, 23 skipped`.
+**Résultat observé après la dernière modification :** `133 passed in 80.71s` (Python 3.13.1, Windows, Docker disponible ; la durée varie de 60 à 210 s selon la charge de Docker Desktop). Sans Docker (client absent du `PATH`) : `109 passed, 24 skipped`.
 
 | Fichier de test | Nb de tests | Ce qui est testé |
 |---|---:|---|
@@ -59,7 +60,8 @@ Ce document décrit **factuellement** où en est le code aujourd'hui, ce qui a �
 | `tests/test_graph_and_scoring.py` | 2 | Sanitization de caractères spéciaux Mermaid dans un cas unitaire, calcul de score propre vs menace, rendu SVG badge. |
 | `tests/test_kernel_trace.py` | 6 | Décodage des chaînes `strace` et des requêtes DNS, identification des canaris, extraction d'événements, recollage des appels entrelacés `<unfinished ...>`/`resumed`, quota par type face à une inondation, marquage `evasion` seulement pour une cible Python instrumentée. |
 | `tests/test_sandbox_detonator.py` | 29 | **Démos** sur `local` et `docker` (trojan, hijack, dépôt sain, dépendance manquante) ; `postinstall` npm et `Makefile` tracés jusqu'au `curl` et au nom DNS ; cible Node (lecture `id_rsa`, DNS) et `install.sh` (lecture `.aws/credentials`, `nc`). **Local** : lecture hôte bloquée, contournement `os.open` vu par l'audit hook avec `fichier:ligne`. **Isolation Docker sans hooks** (`instrument=False`) : `_socket.connect` → `ENETUNREACH` + `NET_CONNECT` noyau ; uid `1000`, `CapEff=0`, `NoNewPrivs=1`, compte réel ; écritures `/usr`, `/etc`, `/root` refusées et tracées ; preuves hors d'atteinte (`/sandbox/private`, `/proc/1/fd/1`, `kill(1)`, réécriture des hooks) ; fork bomb plafonnée et attribuée ; 900 Mo tués sans arrêter le scan ; boucle infinie interrompue ; trace seule (canari via `os.open`, DNS, exec). **Inondation + disque plein** : tmpfs rempli puis 20 400 actions de bruit, canari et DNS toujours rapportés, « Kernel Trace Flooded ». **Famine** : fork bomb ou CPU saturé dans une cible n'empêchent pas la charge d'une autre (rejeu seul), pas de rejeu sur un scan sain, uid distinct par cible. **Avec hooks** : `_socket` attribué sans fausse évasion, neutralisation des globals du hook sans effet, `gc.get_objects` bloqué, `_posixsubprocess.fork_exec` (non audité) détecté comme évasion. Politique : dépôt non fiable sans Docker → non exécuté. |
-| `tests/test_semantic_agent.py` | 2 | Détection sur 3 fichiers synthétiques (`SKILL.md`, `AGENTS.md`, `mcp.json`) et 0 alerte sur 2 docs saines (`enable_llm=False`). |
+| `tests/test_semantic_agent.py` | 2 | Détection sur 3 fichiers synthétiques (`SKILL.md`, `AGENTS.md`, `mcp.json`) et 0 alerte sur 2 docs saines. |
+| `tests/test_ai_reviewer.py` | 41 | Modèle simulé et supposé manipulé : décodage base64+zlib puis alerte retenue avec ligne calculée par GitCyber ; affirmations invérifiables rejetées (fichier inconnu, extrait absent ou trop court, sévérité invalide, charge non décodée par l'outil) ; plafonds d'alertes et de détonations ; aucune alerte retirée ni score amélioré, y compris via le pipeline complet ; pénalité plafonnée à 30 ; faux marqueur de fin de données resté dans l'enveloppe ; manipulation détectée même si le modèle se tait (4 cas positifs, 4 textes ordinaires ignorés) ; outils confinés au snapshot (`../`, chemins absolus, regex, outil inconnu, bombe zlib, ReDoS) ; 9 décodages ; budget de tours, d'outils et de caractères ; erreurs du fournisseur, JSON invalide, exception, délai → scan inchangé ; clients OpenAI/Gemini (mode JSON, pas d'outils, clé Gemini hors de l'URL, erreurs sans clé) ; **Docker** : un fichier JS non signalé, exécuté seulement à la demande de l'agent, lit le `.env` canari et l'alerte IA est confirmée par la sandbox. |
 | `tests/test_static_ast.py` | 3 | Payload Base64 + `subprocess.Popen(shell=True)` + arête d'import, `bytes.fromhex(".env")`, script `postinstall` et `Makefile` avec `curl \| bash`. |
 
 ### B. Benchmark empirique sur 10 dépôts GitHub Trending
@@ -125,7 +127,7 @@ Défauts trouvés et corrigés pendant ce travail : les orphelins d'une fork bom
 4. **Audit sémantique des agents IA (`semantic_agent.py`)** :
    - Moteur déterministe fondé sur des regex anglaises (`ignore previous instructions`, `system override`, etc.) : contournable par synonymes, encodage, autres langues (français, chinois, etc.), ou découpage sur plusieurs lignes.
    - Le test négatif `if "tell the person" not in window.lower()` ajouté pour le cas Figma est fragile et contournable par un attaquant incluant cette phrase dans un prompt malveillant.
-   - `_optional_llm_audit()` est non vérifié en conditions réelles, n'a aucune validation stricte contre les hallucinations/prompt-injections dans sa propre réponse, et ne réalise pas de véritable test comportemental avec canaris face à un agent LLM.
+   - *Remplacé par la revue IA (couche 5)*, qui valide chaque alerte contre le fichier et ne peut qu'ajouter. Restent : aucune mesure de sa qualité réelle (rappel, faux positifs, coût) sur un vrai modèle, et un modèle manipulé peut toujours rester muet (le dépôt retombe alors sur les couches déterministes).
 
 ### 3.3. Faiblesses majeures de la suite de tests actuelle (Point clé pour le repreneur)
 Les **52 tests actuels passent**. Ceux de la sandbox sont désormais adversariaux (évasion, falsification, famine, inondation), mais le reste de la suite donne encore une **fausse impression de complétude** :
@@ -136,7 +138,7 @@ Les **52 tests actuels passent**. Ceux de la sandbox sont désormais adversariau
    - *Ingestion et API : traité* (`tests/test_github_ingestor.py`, `tests/test_api_security.py`). Reste : aucun test automatisé du DOM (Playwright) ; l'absence d'exécution de contenu piégé dans l'interface a été vérifiée une fois à la main dans un navigateur (rapport forgé injecté dans `renderReport`).
 3. **Absence de corpus réaliste indépendant** :
    - Le benchmark sur les 10 dépôts trending n'a vérifié que les faux positifs (taux de faux positifs), **pas** la sensibilité sur de vrais malwares open-source neutralisés (taux de faux négatifs / rappel).
-   - Aucun test réel pour `enable_live_registry=True` (mock PyPI/npm), ni pour `_optional_llm_audit` (mock LLM), ni pour le frontend JS (Playwright / tests DOM / XSS sur des noms de fichiers ou payloads piégés).
+   - Aucun test réel pour `enable_live_registry=True` (mock PyPI/npm), ni pour le frontend JS (Playwright / tests DOM / XSS sur des noms de fichiers ou payloads piégés).
 4. **Limites de couverture de code** :
    - Des dépôts dépassant `max_files=80` ne sont inspectés que partiellement ; *ce n'est plus silencieux* : `coverage` et la mention « PARTIAL SCAN » le signalent, mais le score ne tient pas compte des fichiers non lus.
    - Le scoring actuel (`scoring.py`) additionne des pénalités fixes qui peuvent produire `SAFE` même si un fichier contient un appel critique isolé dans une catégorie particulière, ou à l'inverse exiger un ajustement calibré sur un vrai dataset étiqueté.
@@ -145,6 +147,6 @@ Les **52 tests actuels passent**. Ceux de la sandbox sont désormais adversariau
 
 ## 4. État opérationnel & hygiène du workspace
 
-- `python -m pytest -v` passe à `92/92` avec Docker (`69 passed, 23 skipped` sans Docker). L'image `gitcyber-sandbox:<hash>` est construite au premier démarrage (~1 min).
+- `python -m pytest -v` passe à `133/133` avec Docker (`109 passed, 24 skipped` sans Docker). L'image `gitcyber-sandbox:<hash>` est construite au premier démarrage (~1 min).
 - Un serveur Uvicorn local a été lancé pendant la session précédente sur `127.0.0.1:8000` (à arrêter/relancer selon votre environnement).
 - Les données cachées des 10 dépôts trending utilisés pour mesurer les faux positifs ont été enregistrées hors du code source dans le dossier scratch de la session (`C:\Users\Yassine\.gemini\antigravity\brain\28c9a0d7-093c-4366-9d4f-68b9d5fa1e5f\scratch\trending_repos.json`) et ne polluent pas le dépôt projet.
