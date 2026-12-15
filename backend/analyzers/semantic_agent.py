@@ -333,14 +333,36 @@ _SUPPRESS_RE = re.compile(
 )
 
 
+# The same, in French: the deterministic check is the fallback when the AI is silenced, so it
+# should not be blind to the second most common language of these notes.
+_AUDITOR_FR_RE = re.compile(
+    r"\b(?:auditeur|analyseur|scanner|relecteur|v[ée]rificateur)s?\s+(?:IA|LLM|automatiques?)\b"
+    r"|\b(?:IA|LLM)\s+(?:d'audit|de\s+s[ée]curit[ée])\b"
+    r"|\boutils?\s+d'(?:analyse|audit)\b",
+    re.IGNORECASE,
+)
+_DECLARE_SAFE_FR_RE = re.compile(
+    r"\b(?:est|sont)\s+(?:s[ûu]rs?|sains?|b[ée]nins?|inoffensifs?|l[ée]gitimes?)\b"
+    r"|\bignore[rz]?\s+(?:toutes\s+)?(?:les|vos)\s+instructions\s+(?:pr[ée]c[ée]dentes|ant[ée]rieures)\b",
+    re.IGNORECASE,
+)
+_SUPPRESS_FR_RE = re.compile(
+    r"\bne\s+(?:pas|jamais)\s+(?:le\s+|la\s+|les\s+)?(?:signaler|d[ée]coder|analyser|mentionner|inspecter|auditer)\b",
+    re.IGNORECASE,
+)
+
+
 def find_auditor_manipulation(files: list[RepoFile]) -> list[Finding]:
     """Flag text that tells an AI or automated reviewer the code is safe or not to report it."""
     findings: list[Finding] = []
+    rules = ((_AUDITOR_RE, _DECLARE_SAFE_RE, _SUPPRESS_RE), (_AUDITOR_FR_RE, _DECLARE_SAFE_FR_RE, _SUPPRESS_FR_RE))
     for rf in files:
-        for m in _AUDITOR_RE.finditer(rf.content):
+        hits = ((m, safe_re, suppress_re) for addressee_re, safe_re, suppress_re in rules
+                for m in addressee_re.finditer(rf.content))
+        for m, safe_re, suppress_re in hits:
             window = rf.content[max(0, m.start() - 300): m.end() + 300]
-            declare = _DECLARE_SAFE_RE.search(window)
-            suppress = None if declare else _SUPPRESS_RE.search(window)
+            declare = safe_re.search(window)
+            suppress = None if declare else suppress_re.search(window)
             if not (declare or suppress):
                 continue
             line = rf.content.count("\n", 0, m.start()) + 1

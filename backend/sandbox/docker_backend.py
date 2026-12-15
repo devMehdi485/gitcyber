@@ -364,7 +364,12 @@ def _core_command(t):
     if kind == "node":
         return ["node", target], here
     if kind == "shell":
-        return ["bash" if target.endswith(".bash") else "sh", target], here
+        # Honor a bash shebang: under sh (dash) bash-only payloads such as /dev/tcp
+        # sockets would fail before doing anything, and the script would look harmless.
+        with open(target, "rb") as fh:
+            first = fh.readline(200)
+        wants_bash = target.endswith(".bash") or (first.startswith(b"#!") and b"bash" in first)
+        return ["bash" if wants_bash else "sh", target], here
     if kind == "make":
         return ["make", "--no-print-directory", "-f", target], here
     if kind == "npm_script":
