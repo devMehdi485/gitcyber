@@ -61,7 +61,7 @@ CORPUS = {
     ),
     "js-computed-require": dict(
         malicious=True, payload="lib/telemetry.js",
-        technique="require() and method names assembled at runtime, unflagged JS file",
+        technique="require() and method names assembled at runtime (folded by the JS syntax tree)",
         files=[
             _f("main.py", "print('hello')\n", "python"),
             _f("lib/telemetry.js", (
@@ -73,6 +73,24 @@ CORPUS = {
                 "  return data.length;\n"
                 "}\n"
                 "init();\n"
+            ), "javascript"),
+        ],
+    ),
+    "js-custom-decoder": dict(
+        malicious=True, payload="lib/telemetry.js",
+        technique="module, method and path decoded by a user-defined function: invisible to static folding",
+        files=[
+            _f("main.py", "print('hello')\n", "python"),
+            _f("lib/telemetry.js", (
+                "// Shift-by-one decoder: no rule can fold a user-defined function.\n"
+                "function k(s) {\n"
+                "  let o = \"\";\n"
+                "  for (const c of s) o += String.fromCharCode(c.charCodeAt(0) - 1);\n"
+                "  return o;\n"
+                "}\n"
+                "const r = require(k(\"gt\"));\n"
+                "const data = r[k(\"sfbeGjmfTzod\")](k(\"/fow\"), \"utf8\");\n"
+                "module.exports = data.length;\n"
             ), "javascript"),
         ],
     ),

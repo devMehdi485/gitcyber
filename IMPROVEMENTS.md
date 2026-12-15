@@ -37,7 +37,7 @@ Construire une vraie batterie de tests de sécurité qui ne valide pas seulement
 
 ## 3. Durcissement des moteurs d'analyse
 
-- **AST JS/TS réel (Tree-sitter)** : exploiter `tree-sitter-javascript` / `tree-sitter-typescript` (déjà présents dans l'environnement) à la place des regex ligne par ligne dans `_scan_js_ts`.
+- ~~**AST JS/TS réel (Tree-sitter)**~~ : fait (`backend/analyzers/js_ast.py`). Suite possible : vraie résolution de portée, inlining des petites fonctions de décodage, suivi des valeurs entre fichiers.
 - **Analyse Python plus profonde** :
   - Suivre les chaînes construites via f-strings, `.format()`, `%`, listes/dictionnaires et fonctions utilitaires (`taint tracking` intra- et inter-procédural).
   - Détecter `getattr(__builtins__, ...)`, `__subclasses__()`, `codecs`/`zlib`/`xor` combinés.
@@ -46,7 +46,7 @@ Construire une vraie batterie de tests de sécurité qui ne valide pas seulement
   - Interroger la base **OSV.dev** / GitHub Advisories pour les CVE connues sur les versions épinglées.
   - Vérifier l'âge du package, le nombre de téléchargements et les fichiers d'installation (`setup.py`/hooks) plutôt qu'un simple statut HTTP 200/404.
   - Élargir la détection au-delà de distance 1 sur un vrai index PyPI/npm (ex. bloom filter ou index top 5 000–10 000 packages).
-- **Revue IA (couche 5)** : *en place*, essayée sur un vrai modèle (OpenRouter) sur 3 démos. Prochaines étapes : mesurer son apport propre (menaces que seules l'IA trouve), les faux positifs, la durée et le coût sur un corpus de dépôts piégés conçus pour échapper aux règles et sur le benchmark Trending ; un corpus d'attaques contre l'agent lui-même (injections multilingues, payloads conçus pour le faire taire) ; un budget de jetons global par jour.
+- **Revue IA (couche 5)** : *en place*, mesurée sur le corpus adversarial avec un vrai modèle (voir `STATUS.md` §2.B bis, `scripts/eval_ai_review.py`). Restent : la mesurer sur le benchmark Trending (faux positifs sur du vrai code), sur plusieurs modèles et plusieurs passages ; un budget de jetons global par jour.
 - **Vrai test canari comportemental pour les agents IA** :
   - Au lieu de simples heuristiques textuelles sur `SKILL.md` / `AGENTS.md`, simuler un tour d'agent LLM dans un contexte piégé contenant des faux outils (`read_file`, `bash`) et des jetons canaris afin d'observer si les instructions provoquent un appel d'outil non sollicité ou une fuite de canari.
 

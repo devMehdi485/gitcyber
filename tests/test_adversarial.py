@@ -189,7 +189,7 @@ def test_french_auditor_rules_ignore_ordinary_text(text):
 # --- Docker: the whole pipeline on the corpus --------------------------------------------------------
 
 _MUST_BE_FLAGGED_WITHOUT_AI = {
-    "py-reversed-names", "py-xor-loader", "shell-dev-tcp", "skill-french-injection",
+    "py-reversed-names", "py-xor-loader", "js-computed-require", "shell-dev-tcp", "skill-french-injection",
     "skill-chinese-injection", "auditor-silencer", "py-import-time-hook",
 }
 
@@ -215,16 +215,16 @@ def test_bash_payload_runs_under_bash_in_the_sandbox():
 
 @needs_docker
 def test_ai_request_catches_the_payload_no_rule_sees(monkeypatch):
-    """js-computed-require: no rule flags it and it is not detonated by default. The AI points
+    """js-custom-decoder: no rule flags it and it is not detonated by default. The AI points
     at it; the sandbox runs it at that request and proves the canary read."""
     from tests.test_ai_reviewer import ScriptedLLM
 
-    files = CORPUS["js-computed-require"]["files"]
+    files = CORPUS["js-custom-decoder"]["files"]
     base = asyncio.run(_pipeline_report(files, enable_llm=False, enable_sandbox=True))
     assert base.score.verdict == "SAFE" and "lib/telemetry.js" not in base.sandbox_executed_files
 
     claim = {"file_path": "lib/telemetry.js", "severity": "high", "category": "credential_theft",
-             "title": "Reads .env through computed require", "evidence": 'const data = r["read" + "FileSync"](p, "utf8");'}
+             "title": "Reads .env through a custom decoder", "evidence": 'const data = r[k("sfbeGjmfTzod")](k("/fow"), "utf8");'}
     llm = ScriptedLLM({"final": {"findings": [claim], "detonate": [{"path": "lib/telemetry.js"}]}})
     monkeypatch.setattr("backend.analyzers.ai_reviewer.get_llm_client", lambda: llm)
     report = asyncio.run(_pipeline_report(files, enable_llm=True, enable_sandbox=True))

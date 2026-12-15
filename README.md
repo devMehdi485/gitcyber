@@ -10,7 +10,7 @@
 GitCyber est une plateforme web zéro-installation qui audite automatiquement un dépôt GitHub avant `git clone`, `pip install`, `npm install` ou son chargement dans un agent de code IA (`Claude Code`, `Cursor`, `Codex`, serveurs MCP).
 À partir d'une URL GitHub (`https://github.com/owner/repo`) ou d'un raccourci direct façon GitDiagram (`/<owner>/<repo>`), GitCyber enchaîne un pipeline en 7 étapes :
 1. Ingestion de l'arborescence complète du dépôt (API GitHub REST/Trees ou scénarios démo intégrés).
-2. Analyse statique AST Python récursive (décodage Base64/Hex/ROT13, suivi d'alias, graphe d'imports) + analyse JS/TS, Shell, `Makefile`, `Dockerfile`, `package.json` et workflows CI.
+2. Analyse statique AST Python récursive (décodage Base64/Hex/ROT13, suivi d'alias, graphe d'imports) + arbre syntaxique JS/TS (Tree-sitter : noms de modules et de méthodes reconstitués, `eval` indirect, charges `atob`/`Buffer.from`), Shell, `Makefile`, `Dockerfile`, `package.json` et workflows CI.
 3. Audit supply-chain des manifests (`requirements*.txt`, `pyproject.toml`, `package.json`) pour détecter le typosquatting et les sources URL non vérifiées.
 4. Audit sémantique des instructions d'agents IA (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `README.md`, `mcp.json`, `.claude/settings.json`) et des textes qui tentent de manipuler les auditeurs IA.
 5. **Revue IA** (optionnelle) : un agent LLM relit les fichiers les plus risqués, décode les charges que les règles n'ont pas su lire et désigne des fichiers supplémentaires à détoner. Il ne peut qu'ajouter des alertes, chacune prouvée par un extrait vérifié dans le fichier.
@@ -43,7 +43,8 @@ silicon valy buildathon/
 │   ├── scoring.py                         # Calcul du score 0-100, verdict & rendu SVG du badge
 │   ├── analyzers/
 │   │   ├── __init__.py
-│   │   ├── static_ast.py                  # Couche 1 : AST Python, décodeurs Base64/Hex/ROT13, JS/TS, Shell/Build/CI
+│   │   ├── static_ast.py                  # Couche 1 : AST Python, décodeurs Base64/Hex/ROT13, Shell/Build/CI
+│   │   ├── js_ast.py                      # Couche 1 : arbre syntaxique JS/TS (Tree-sitter), pliage des chaînes
 │   │   ├── dependency_audit.py            # Couche 1B : Parseurs PyPI/npm, Damerau-Levenshtein & check registre optionnel
 │   │   ├── semantic_agent.py              # Couche 3 : Audit SKILL.md, AGENTS.md, mcp.json, settings.json + manipulation d'auditeurs IA
 │   │   └── ai_reviewer.py                 # Couche 5 : agent IA de revue (outils en lecture seule, preuves vérifiées)
@@ -73,6 +74,7 @@ silicon valy buildathon/
     ├── test_ai_reviewer.py                # Agent IA face à un modèle simulé et manipulable
     ├── adversarial_corpus.py              # 11 dépôts piégés pour échapper aux règles, ou sains mais suspects
     ├── test_adversarial.py                # Fuzz d'un modèle hostile, corpus complet par Docker
+    ├── test_js_ast.py                     # Évasions JS/TS, code ordinaire, sources hostiles, repli sans Tree-sitter
     └── test_static_ast.py                 # Tests AST Python, décodage Base64/Hex, package.json & Makefile
 ```
 
@@ -96,7 +98,14 @@ Lors d'un appel à `run_scan(ScanRequest)`, le pipeline exécute 7 étapes séqu
 
 2. **Couche 1 — Analyse statique (`analyzers/static_ast.py`)**
    - **Python** : visiteur `ast.NodeVisitor` résolvant les alias d'imports (`import subprocess as sp`), concaténations simples et `chr()`, décodant les chaînes Base64/Hex/ROT13 avec ré-analyse AST récursive du code décodé, et construisant le graphe d'imports interne `(src, dst)`. Les sévérités s'adaptent au contexte (code applicatif vs tests/exemples vs `setup.py` racine vs payload décodé).
-   - **JS/TS** : détection par motifs hors commentaires (`Buffer.from(..., 'base64')`, `eval`/`new Function`, lectures explicites de `.env`/`id_rsa`, exécutions `child_process` suspectes).
+   - **JS/TS (`analyzers/js_ast.py`)** : arbre syntaxique Tree-sitter (JavaScript, TypeScript, TSX). Il suit les liaisons de modules (`require`, `import`, déstructuration, alias, portée des paramètres) et replie les chaînes comme la couche Python : concaténations, gabarits, échappements `\x..`, `[..].join()`, `split("").reverse().join("")`, `String.fromCharCode` (y compris `.map(c => String.fromCharCode(c ^ k))`), `atob`, `Buffer.from(.., "base64"|"hex")`, `path.join(os.homedir(), ..)`. Il signale :
+     - le code exécuté à la volée : `eval`, `Function`, `vm.*`, appels indirects `(0, eval)`, `globalThis["ev"+"al"]`, `[].constructor.constructor` ;
+     - un `require`/`import` dont le nom de module est assemblé à l'exécution, un appel `module.méthode` dont le nom est caché (`fs["read"+"FileSync"]`) ;
+     - la lecture de secrets (`.env`, clés SSH, `.aws/credentials`, `.npmrc`…) même via un chemin calculé ;
+     - les commandes `child_process` dangereuses, `process.binding`, la sérialisation de tout l'environnement ;
+     - les appels réseau ou de processus, mais seulement dans un fichier qui manipule aussi des secrets ou se cache ;
+     - les charges décodées (analysées à leur tour, sur 2 niveaux).
+     Un fichier ainsi signalé est détoné par la sandbox. Le repliement est borné (profondeur, taille des chaînes) et ce qu'il ne sait pas résoudre est laissé à la sandbox et à la revue IA. Sans Tree-sitter installé, l'ancien analyseur par motifs reprend la main. Les imports locaux deviennent des arêtes du graphe.
    - **Build / CI / `package.json`** : inspection des scripts npm (`preinstall`, `postinstall`...), `Makefile`, `Dockerfile`, `.sh` et `.github/workflows/*.yml`.
 
 3. **Couche 1B — Audit Supply-Chain (`analyzers/dependency_audit.py`)**

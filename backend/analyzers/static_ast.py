@@ -10,6 +10,7 @@ import re
 import zlib
 from typing import Optional
 
+from backend.analyzers.js_ast import analyze_js_ts
 from backend.models import Finding, RepoFile, Severity
 
 _B64_RE = re.compile(r"^[A-Za-z0-9+/]{24,}={0,2}$")
@@ -826,6 +827,7 @@ def analyze_static_ast(files: list[RepoFile]) -> tuple[list[Finding], list[tuple
     findings: list[Finding] = []
     import_edges: list[tuple[str, str]] = []
     py_modules = _build_python_module_map(files)
+    repo_paths = {rf.path.replace("\\", "/") for rf in files}
 
     for rf in files:
         norm_path = rf.path.replace("\\", "/")
@@ -843,7 +845,12 @@ def analyze_static_ast(files: list[RepoFile]) -> tuple[list[Finding], list[tuple
             findings.extend(visitor.findings)
             import_edges.extend(visitor.import_edges)
         elif rf.language in {"javascript", "typescript"}:
-            findings.extend(_scan_js_ts(rf))
+            tree_result = analyze_js_ts(rf, repo_paths)  # syntax tree; None without Tree-sitter
+            if tree_result is None:
+                findings.extend(_scan_js_ts(rf))
+            else:
+                findings.extend(tree_result[0])
+                import_edges.extend(tree_result[1])
         elif basename == "package.json":
             findings.extend(_scan_package_json_scripts(rf))
         elif rf.language in {"shell", "makefile", "dockerfile"} or (

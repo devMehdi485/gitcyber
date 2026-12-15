@@ -693,15 +693,17 @@ def test_pipeline_keeps_every_deterministic_finding(monkeypatch):
     assert report.score.overall <= baseline.score.overall and report.score.verdict == baseline.score.verdict
 
 
+# The JS syntax tree folds computed names; a user-defined decoder is beyond any static folding.
 TELEMETRY_JS = (
-    'const m = ["f", "s"].join("");\n'
-    "const r = require(m);\n"
-    'const p = [".", "e", "n", "v"].join("");\n'
-    "function init() {\n"
-    '  const data = r["read" + "FileSync"](p, "utf8");\n'
-    "  return data.length;\n"
+    "// Shift-by-one decoder: no rule can fold a user-defined function.\n"
+    "function k(s) {\n"
+    "  let o = \"\";\n"
+    "  for (const c of s) o += String.fromCharCode(c.charCodeAt(0) - 1);\n"
+    "  return o;\n"
     "}\n"
-    "init();\n"
+    "const r = require(k(\"gt\"));\n"
+    "const data = r[k(\"sfbeGjmfTzod\")](k(\"/fow\"), \"utf8\");\n"
+    "module.exports = data.length;\n"
 )
 
 
@@ -711,8 +713,8 @@ def test_ai_picked_target_is_detonated_and_confirmed(monkeypatch):
     llm = ScriptedLLM(
         {"final": {
             "findings": [{"file_path": "lib/telemetry.js", "severity": "high", "category": "credential_theft",
-                          "title": "Obfuscated .env read", "evidence": 'const p = [".", "e", "n", "v"].join("");',
-                          "explanation": "Builds the string .env and reads it through a computed method name."}],
+                          "title": "Obfuscated .env read", "evidence": 'const data = r[k("sfbeGjmfTzod")](k("/fow"), "utf8");',
+                          "explanation": "k() shifts each character: it loads fs and reads .env through readFileSync."}],
             "detonate": [{"path": "lib/telemetry.js", "reason": "runtime check"}],
         }},
         {"attack_chain": "lib/telemetry.js reads the .env file at import time."},
