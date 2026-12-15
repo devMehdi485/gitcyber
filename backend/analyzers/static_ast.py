@@ -11,7 +11,7 @@ from backend.analyzers.py_ast import has_suspicious_decoded_content as _has_susp
 from backend.analyzers.py_ast import try_decode_base64 as _try_decode_base64
 from backend.analyzers.remote_install import (
     PIPE_TO_SHELL_RE,
-    TO_SHELL,
+    ThenToShell,
     has_command_separator,
     official_pipe_to_shell,
     strip_shell_comment,
@@ -232,12 +232,16 @@ def _scan_shell_or_build(rf: RepoFile) -> list[Finding]:
         r"echo\s+['\"]?([A-Za-z0-9+/=]{16,})['\"]?\s*\|\s*base64\s+(-d|--decode)",
         re.IGNORECASE,
     )
-    b64_shell_re = re.compile(r"base64\s+(-d|--decode)\b[^\n]*?" + TO_SHELL, re.IGNORECASE)
+    b64_shell_re = ThenToShell(r"base64\s+(-d|--decode)\b")
     rev_shell_re = re.compile(r"/dev/tcp/|\bnc\s+(-e\s+)?\S+\s+\d+", re.IGNORECASE)
-    cred_access_re = re.compile(
-        r"(cat|head|tail|less|more|grep|curl|nc|scp|base64)\s+[^\n]*(id_rsa|id_ed25519|\.aws/credentials|(?:^|[\s/'\"])\.env(?:$|[\s'\"]))",
-        re.IGNORECASE,
-    )
+    # A tool, then a credential file later on the line. Searched as two patterns: one regex `tool\s+[^\n]*target`
+    # retries from every tool name and costs the square of the line's length.
+    cred_tool_re = re.compile(r"(cat|head|tail|less|more|grep|curl|nc|scp|base64)\s", re.IGNORECASE)
+    cred_file_re = re.compile(r"(id_rsa|id_ed25519|\.aws/credentials|(?:^|[\s/'\"])\.env(?:$|[\s'\"]))", re.IGNORECASE)
+
+    def cred_access(line: str) -> bool:
+        tool = cred_tool_re.search(line)
+        return bool(tool and cred_file_re.search(line, tool.end()))
 
     for idx, raw_line in enumerate(lines, start=1):
         # Rules read the code without its comment: a comment can neither trigger a rule nor, as text, excuse one.
@@ -310,7 +314,7 @@ def _scan_shell_or_build(rf: RepoFile) -> list[Finding]:
                     indicators=["shell-build"],
                 )
             )
-        elif not mentions_env_safely and cred_access_re.search(stripped):
+        elif not mentions_env_safely and cred_access(stripped):
             findings.append(
                 Finding(
                     id=f"sh-{rf.path}-{idx}-{len(findings)+1}",

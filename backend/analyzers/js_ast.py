@@ -22,6 +22,7 @@ import base64
 import binascii
 import posixpath
 import re
+import time
 import urllib.parse
 from typing import Optional, Union
 
@@ -42,6 +43,9 @@ except Exception:  # pragma: no cover - exercised only where the wheels are miss
 
 MAX_SOURCE_CHARS = 2_000_000
 MAX_DEPTH = 40              # expression nesting followed while folding
+MAX_STEPS = 500_000         # values and references resolved for a file, decoded layers included
+MAX_FILE_SECONDS = 3.0      # wall-clock time for the same
+SHALLOW_DEPTH = 2           # nesting still followed past the budget: `eval`, `require("x")`, `child_process.exec`
 MAX_STRING = 100_000        # longest folded string kept
 MAX_DECODE_LAYERS = 2       # decoded payloads analyzed recursively
 
@@ -162,9 +166,22 @@ def _secret_target(path: str) -> Optional[str]:
     return None
 
 
+class _Budget:
+    """Work spent resolving one file. Each call node resolves its callee and arguments down to MAX_DEPTH, so a chain
+    of 75 000 calls (`f()()()…`, tagged templates, `f(f(f(…)))`) costs 40 times its length: seconds per file. Past
+    the budget, nesting is followed SHALLOW_DEPTH levels only and the file is reported as not fully analyzed."""
+
+    def __init__(self) -> None:
+        self.steps = 0
+        self.deadline = time.monotonic() + MAX_FILE_SECONDS
+        self.line: Optional[int] = None  # where the budget ran out
+
+
 class _Analyzer:
     def __init__(self, rf: RepoFile, source: str, repo_paths: set[str], layer: int = 0,
-                 outer_line: Optional[int] = None, outer_lines: Optional[list[str]] = None) -> None:
+                 outer_line: Optional[int] = None, outer_lines: Optional[list[str]] = None,
+                 budget: Optional[_Budget] = None) -> None:
+        self.budget = budget or _Budget()
         self.path = rf.path.replace("\\", "/")
         self.rf = rf
         self.source = source
@@ -191,6 +208,16 @@ class _Analyzer:
 
     def line_of(self, node) -> int:
         return self.outer_line if self.outer_line is not None else node.start_point[0] + 1
+
+    def depth_limit(self, node) -> int:
+        """How deep this value or reference may still be followed; counts the step against the budget."""
+        budget = self.budget
+        budget.steps += 1
+        if budget.line is None and (
+            budget.steps > MAX_STEPS or (not budget.steps & 4095 and time.monotonic() > budget.deadline)
+        ):
+            budget.line = self.line_of(node)
+        return MAX_DEPTH if budget.line is None else SHALLOW_DEPTH
 
     def emit(self, severity: Severity, title: str, description: str, node, cwe: str,
              indicators: list[str], decoded: Optional[str] = None) -> None:
@@ -243,7 +270,7 @@ class _Analyzer:
         return "".join(parts), hidden
 
     def value(self, node, depth: int = 0) -> Optional[Value]:
-        if node is None or depth > MAX_DEPTH:
+        if node is None or depth > self.depth_limit(node):
             return None
         t = node.type
         if t == "string":
@@ -463,7 +490,7 @@ class _Analyzer:
     def ref(self, node, depth: int = 0) -> tuple[Optional[str], bool]:
         """Canonical name of what an expression refers to (`fs.readFileSync`, `child_process.exec`,
         `eval`), and whether it was reached through computed names."""
-        if node is None or depth > MAX_DEPTH:
+        if node is None or depth > self.depth_limit(node):
             return None, False
         t = node.type
         if t == "identifier":
@@ -849,7 +876,7 @@ class _Analyzer:
         if self.layer >= MAX_DECODE_LAYERS:
             return
         sub = _analyze_source(self.rf, decoded, self.repo_paths, self.layer + 1, self.line_of(node),
-                              self.outer_lines if self.outer_lines is not None else self.lines)
+                              self.outer_lines if self.outer_lines is not None else self.lines, self.budget)
         if sub is None:
             return
         for f in sub.findings:
@@ -869,6 +896,20 @@ class _Analyzer:
         harvests the environment or hides what it does, they are the exfiltration channel."""
         for body, node in self._eval_bodies:
             self.inspect_decoded(body, "String", node, always=True)
+        if self.layer == 0 and self.budget.line is not None:
+            line = self.budget.line
+            lines = self.outer_lines if self.outer_lines is not None else self.lines
+            self.findings.append(Finding(
+                id=f"js-{self.path}-{line}-{len(self.findings) + 1}", layer="static_ast",
+                severity="info" if self.is_test else "medium",
+                title="JavaScript file too costly to analyze completely",
+                description="Resolving the expressions in this file takes more work than the analysis allows; from "
+                            f"line {line} on, nested expressions are followed only {SHALLOW_DEPTH} levels deep. "
+                            "Oversized expression chains can be used to hide code.",
+                file_path=self.path, line=line,
+                code_snippet=lines[line - 1].strip()[:300] if 0 < line <= len(lines) else None,
+                cwe="CWE-506", indicators=["analysis-budget"],
+            ))
         if not self.context:
             return
         lines = self.outer_lines if self.outer_lines is not None else self.lines
@@ -915,14 +956,15 @@ def _is_build(path: str) -> bool:
 
 
 def _analyze_source(rf: RepoFile, source: str, repo_paths: set[str], layer: int = 0,
-                    outer_line: Optional[int] = None, outer_lines: Optional[list[str]] = None) -> Optional[_Analyzer]:
+                    outer_line: Optional[int] = None, outer_lines: Optional[list[str]] = None,
+                    budget: Optional[_Budget] = None) -> Optional[_Analyzer]:
     if not _LANGS or len(source) > MAX_SOURCE_CHARS:
         return None
     parser = _ts.Parser(_LANGS[_grammar(rf.path)])
     tree = parser.parse(source.encode("utf-8", errors="replace"))
     if layer and tree.root_node.has_error and not tree.root_node.named_children:
         return None
-    analyzer = _Analyzer(rf, source, repo_paths, layer, outer_line, outer_lines)
+    analyzer = _Analyzer(rf, source, repo_paths, layer, outer_line, outer_lines, budget)
     analyzer.run(tree.root_node)
     analyzer.finish()
     return analyzer

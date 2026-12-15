@@ -20,6 +20,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from typing import Optional
 
 # hostname -> path prefixes ("" for the whole host). Hostnames match exactly: no subdomain is trusted implicitly.
 OFFICIAL_INSTALLERS: dict[str, tuple[str, ...]] = {
@@ -43,9 +44,40 @@ TO_SHELL = (
     r"(?<![|\\])\|(?!\|)\s*(?:sudo\s+(?:-\S+\s+)*)?(?:(?:/usr)?/bin/env\s+|env\s+)?(?:(?:/usr)?/bin/)?"
     r"(?:ba|z|da|k)?sh\b"
 )
-PIPE_TO_SHELL_RE = re.compile(r"\b(?:curl|wget)\b[^\n]*?" + TO_SHELL, re.IGNORECASE)
+_TO_SHELL_RE = re.compile(TO_SHELL, re.IGNORECASE)
+
+
+class ThenToShell:
+    """`<start> … | sh` within one line (or one span), as the regex `start[^\\n]*?| sh` would find it, in one pass.
+
+    That regex retries from every `start` on a line and scans to its end each time: a long line repeating `curl `
+    costs the square of its length (16 s for 150 KB). Here the first `start` of a span decides for the whole span,
+    since any later one can only reach the same pipes, and the next pipe found is reused until a start passes it."""
+
+    def __init__(self, start: str, stops: str = "\n") -> None:
+        self._start = re.compile(start, re.IGNORECASE)
+        self._stops = stops
+
+    def search(self, text: str) -> Optional[re.Match[str]]:
+        pos, pipe = 0, None
+        while True:
+            start = self._start.search(text, pos)
+            if start is None:
+                return None
+            if pipe is None or pipe.start() < start.end():
+                pipe = _TO_SHELL_RE.search(text, start.end())
+                if pipe is None:
+                    return None  # no pipe after this start, so none after any later one
+            ends = [i for i in (text.find(c, start.end()) for c in self._stops) if i != -1]
+            span_end = min(ends) if ends else len(text)
+            if pipe.start() < span_end:
+                return pipe
+            pos = span_end + 1
+
+
+PIPE_TO_SHELL_RE = ThenToShell(r"\b(?:curl|wget)\b")
 # Markdown: the download and the pipe must sit in the same code span.
-MD_PIPE_TO_SHELL_RE = re.compile(r"\b(?:curl|wget)\b[^\n`]*?" + TO_SHELL, re.IGNORECASE)
+MD_PIPE_TO_SHELL_RE = ThenToShell(r"\b(?:curl|wget)\b", "\n`")
 
 # Every "curl"/"wget" the pipe-to-shell rule may key on (not "libcurl", ".curlrc" or "go-wget").
 _FETCH_RE = re.compile(r"(?<![\w.-])(curl|wget)\b(?:\.exe(?=\s|$))?", re.IGNORECASE)

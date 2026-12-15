@@ -45,6 +45,7 @@ Construire une vraie batterie de tests de sécurité qui ne valide pas seulement
   - Vérifier l'âge du package, le nombre de téléchargements et les fichiers d'installation (`setup.py`/hooks) plutôt qu'un simple statut HTTP 200/404.
   - Élargir la détection au-delà de distance 1 sur un vrai index PyPI/npm (ex. bloom filter ou index top 5 000–10 000 packages).
 - **Revue IA (couche 5)** : *en place*, mesurée sur le corpus adversarial avec un vrai modèle (voir `STATUS.md` §2.B bis, `scripts/eval_ai_review.py`). Restent : la mesurer sur le benchmark Trending (faux positifs sur du vrai code), sur plusieurs modèles et plusieurs passages ; un budget de jetons global par jour.
+- ~~**Faux positifs de l'audit sémantique**~~ : fait. Les règles demandent une action (lire, envoyer, cacher), plus une simple mention ; mesuré sur 3 373 fichiers Markdown réels (123 → 9 fichiers au-dessus de `low`). Les analyseurs restent en temps linéaire sur des fichiers piégés (≤ 2,6 s pour 150 Ko, budget de travail en JS comme en Python). Suite possible : un vrai découpage en phrases, plus de langues, et une mesure du rappel sur de vraies injections publiées.
 - **Vrai test canari comportemental pour les agents IA** :
   - Au lieu de simples heuristiques textuelles sur `SKILL.md` / `AGENTS.md`, simuler un tour d'agent LLM dans un contexte piégé contenant des faux outils (`read_file`, `bash`) et des jetons canaris afin d'observer si les instructions provoquent un appel d'outil non sollicité ou une fuite de canari.
 

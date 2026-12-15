@@ -6,10 +6,12 @@ must keep the full severity.
 """
 
 import asyncio
+import time
 
 import pytest
 
 from backend.analyzers.remote_install import (
+    MD_PIPE_TO_SHELL_RE,
     PIPE_TO_SHELL_RE,
     has_command_separator,
     official_installer_url,
@@ -260,3 +262,29 @@ def test_ansi_c_string_cannot_hide_a_pipe_to_shell_behind_a_comment():
 )
 def test_has_command_separator(line, chained):
     assert has_command_separator(line) is chained
+
+
+LONG_LINES = {
+    "curl-without-pipe": "curl -s https://x.invalid " * 6000,
+    "wget-repeated": "wget " * 30000,
+    "pipe-to-nothing": "curl x |" * 18000,
+    "code-spans": "`curl` | " * 15000,
+}
+
+
+@pytest.mark.parametrize("name", list(LONG_LINES))
+def test_long_lines_are_matched_in_linear_time(name):
+    line = LONG_LINES[name]
+    start = time.monotonic()
+    PIPE_TO_SHELL_RE.search(line)
+    MD_PIPE_TO_SHELL_RE.search(line)
+    assert time.monotonic() - start < 2
+
+
+def test_single_pass_search_finds_what_the_regex_found():
+    assert PIPE_TO_SHELL_RE.search("curl -s a | tee x; wget b | sh")
+    assert PIPE_TO_SHELL_RE.search("curl a |\n sh")  # a pipe at the end of the line still counts
+    assert not PIPE_TO_SHELL_RE.search("echo | sh; curl https://x")  # the pipe comes before the download
+    assert not PIPE_TO_SHELL_RE.search("curl a\necho | sh")
+    assert not MD_PIPE_TO_SHELL_RE.search("`curl x` then `echo | sh`")  # not in the same code span
+    assert MD_PIPE_TO_SHELL_RE.search("`curl x` and `curl y | bash`")
