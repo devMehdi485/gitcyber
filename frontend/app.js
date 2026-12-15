@@ -430,6 +430,7 @@ function findingCard(f) {
               <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300">${escapeHtml(f.layer)}</span>
               ${f.cwe ? `<span class="text-[10px] font-mono text-slate-500">${escapeHtml(f.cwe)}</span>` : ""}
               ${(f.indicators || []).includes("confirmed-by-sandbox") ? `<span class="text-[10px] font-mono px-2 py-0.5 rounded border border-red-500/40 text-red-300">confirmed by sandbox</span>` : ""}
+              ${(f.indicators || []).includes("corroborates-existing") ? `<span class="text-[10px] font-mono px-2 py-0.5 rounded border border-slate-600 text-slate-400">also found by another layer (no extra penalty)</span>` : ""}
             </div>
             <span class="font-mono text-xs text-cyan-400">${escapeHtml(f.file_path)}${f.line ? ":" + f.line : ""}</span>
           </div>

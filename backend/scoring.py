@@ -34,7 +34,7 @@ def compute_score(
                 static_pen += sev_weights_static.get(f.severity, 0)
         elif f.layer == "semantic_agent":
             sem_pen += sev_weights_sem.get(f.severity, 0)
-        elif f.layer == "ai_review":
+        elif f.layer == "ai_review" and "corroborates-existing" not in f.indicators:
             ai_pen += {"critical": 15, "high": 8, "medium": 3, "low": 1}.get(f.severity, 0)
     static_pen += min(6, static_low_pen)
 
