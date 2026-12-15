@@ -43,7 +43,8 @@ silicon valy buildathon/
 │   ├── scoring.py                         # Calcul du score 0-100, verdict & rendu SVG du badge
 │   ├── analyzers/
 │   │   ├── __init__.py
-│   │   ├── static_ast.py                  # Couche 1 : AST Python, décodeurs Base64/Hex/ROT13, Shell/Build/CI
+│   │   ├── static_ast.py                  # Couche 1 : aiguillage par langage, scripts npm, Shell/Build/CI, isolation par fichier
+│   │   ├── py_ast.py                      # Couche 1 : arbre syntaxique Python, pliage des valeurs, décodeurs enchaînés
 │   │   ├── js_ast.py                      # Couche 1 : arbre syntaxique JS/TS (Tree-sitter), pliage des chaînes
 │   │   ├── remote_install.py              # `curl … | sh` : installeurs officiels reconnus sur l'URL téléchargée
 │   │   ├── dependency_audit.py            # Couche 1B : Parseurs PyPI/npm, Damerau-Levenshtein & check registre optionnel
@@ -76,6 +77,7 @@ silicon valy buildathon/
     ├── adversarial_corpus.py              # 11 dépôts piégés pour échapper aux règles, ou sains mais suspects
     ├── test_adversarial.py                # Fuzz d'un modèle hostile, corpus complet par Docker
     ├── test_js_ast.py                     # Évasions JS/TS, code ordinaire, sources hostiles, repli sans Tree-sitter
+    ├── test_py_ast.py                     # Évasions Python, code ordinaire, sources hostiles, budget d'analyse
     ├── test_remote_install.py             # Installeurs officiels face à 39 lignes qui ne font que les citer
     └── test_static_ast.py                 # Tests AST Python, décodage Base64/Hex, package.json & Makefile
 ```
@@ -99,7 +101,13 @@ Lors d'un appel à `run_scan(ScanRequest)`, le pipeline exécute 7 étapes séqu
    - **Couverture** : `ScanReport.coverage` indique combien de fichiers pertinents existaient et combien ont été lus (limite, taille, illisibles, chemins dangereux, arbre tronqué). Un scan partiel est signalé dans le résumé du score, dans l'interface (« PARTIAL ») et sur le badge (« (partial) »).
 
 2. **Couche 1 — Analyse statique (`analyzers/static_ast.py`)**
-   - **Python** : visiteur `ast.NodeVisitor` résolvant les alias d'imports (`import subprocess as sp`), concaténations simples et `chr()`, décodant les chaînes Base64/Hex/ROT13 avec ré-analyse AST récursive du code décodé, et construisant le graphe d'imports interne `(src, dst)`. Les sévérités s'adaptent au contexte (code applicatif vs tests/exemples vs `setup.py` racine vs payload décodé).
+   - **Python (`analyzers/py_ast.py`)** : arbre syntaxique parcouru sans récursion, qui calcule ce qu'une valeur contient vraiment :
+     - les chaînes : concaténations, f-strings, `.format()`, `%`, `''.join([...])`, `[::-1]`, `chr()`/`map(chr, ...)`, compréhensions, `lambda`, `replace`/`upper`… ;
+     - les cibles d'appel : alias d'imports (`import os.path` lie `os`), affectations (`f = eval`), `getattr(x, nom)`, `x.__getattribute__`, `__import__(nom)`, `importlib.import_module(nom)`, `sys.modules[...]`, `vars(os)[...]`, `globals()['__builtins__']`, `__builtins__.__dict__[...]` ;
+     - les chemins : `os.path.join(os.path.expanduser('~'), '.ssh', 'id_rsa')`, `Path.home() / '.aws' / 'credentials'`, `.read_text()`/`.open()` ;
+     - les décodages enchaînés : Base64/32/85, hex, ROT13, zlib/gzip/bz2/lzma (sortie bornée), XOR par compréhension ou `itertools.cycle`, codes de caractères. Le code décodé ou exécuté par `exec`/`eval`/`compile` est analysé à son tour (8 niveaux, dans le même budget).
+     Il signale l'appel dangereux sous son vrai nom (`Obfuscated call to os.system()` quand le nom était caché), l'import d'un module au nom calculé, la lecture d'un fichier secret par un chemin calculé, la collecte des variables d'environnement nommées comme des secrets, l'environnement entier sérialisé ou envoyé sur le réseau, et le gadget `__subclasses__()`. Les noms sont comparés exactement : `model.eval()` ou `cursor.execute()` ne sont plus pris pour `eval`. Les portées suivent Python : un nom défini dans une fonction ou une classe (une méthode `eval`, un attribut de classe `exec`) n'existe pas en dehors, `del` et `except … as x` rendent au nom son sens d'origine, et une liaison qui peut ne pas avoir lieu (`if 0: eval = None`, boucle vide, bloc `try`) ne masque jamais l'import ou la fonction native de ce nom. Le travail est borné par instruction, par fichier et dans le temps (3 s) ; un fichier qui dépasse le budget est signalé `medium` plutôt qu'ignoré. Les sévérités s'adaptent au contexte (code applicatif, tests/exemples en `info`, `setup.py` racine, payload décodé) et les imports locaux, relatifs compris, deviennent des arêtes du graphe.
+   - **Isolation par fichier** : un fichier qui fait échouer un analyseur est signalé (`File could not be analyzed`, `medium`, donc détoné en priorité) et le scan continue sur les autres.
    - **JS/TS (`analyzers/js_ast.py`)** : arbre syntaxique Tree-sitter (JavaScript, TypeScript, TSX). Il suit les liaisons de modules (`require`, `import`, déstructuration, alias, portée des paramètres) et replie les chaînes comme la couche Python : concaténations, gabarits, échappements `\x..`, `[..].join()`, `split("").reverse().join("")`, `String.fromCharCode` (y compris `.map(c => String.fromCharCode(c ^ k))`), `atob`, `Buffer.from(.., "base64"|"hex")`, `path.join(os.homedir(), ..)`. Il signale :
      - le code exécuté à la volée : `eval`, `Function`, `vm.*`, appels indirects `(0, eval)`, `globalThis["ev"+"al"]`, `[].constructor.constructor` ;
      - un `require`/`import` dont le nom de module est assemblé à l'exécution, un appel `module.méthode` dont le nom est caché (`fs["read"+"FileSync"]`) ;

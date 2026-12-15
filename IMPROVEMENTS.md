@@ -38,9 +38,7 @@ Construire une vraie batterie de tests de sécurité qui ne valide pas seulement
 ## 3. Durcissement des moteurs d'analyse
 
 - ~~**AST JS/TS réel (Tree-sitter)**~~ : fait (`backend/analyzers/js_ast.py`). Suite possible : vraie résolution de portée, inlining des petites fonctions de décodage, suivi des valeurs entre fichiers.
-- **Analyse Python plus profonde** :
-  - Suivre les chaînes construites via f-strings, `.format()`, `%`, listes/dictionnaires et fonctions utilitaires (`taint tracking` intra- et inter-procédural).
-  - Détecter `getattr(__builtins__, ...)`, `__subclasses__()`, `codecs`/`zlib`/`xor` combinés.
+- ~~**Analyse Python plus profonde**~~ : fait (`backend/analyzers/py_ast.py`). Pliage des f-strings, `.format()`, `%`, listes, compréhensions et `lambda` ; `getattr`/`__import__`/`importlib`/`sys.modules`/`vars()`/`__builtins__` ; décodages enchaînés (Base64, hex, ROT13, zlib/gzip/bz2/lzma, XOR, codes de caractères) ; `__subclasses__()` ; collecte et envoi de l'environnement ; portées de fonctions et de classes. Reste : aucune fonction n'est inlinée (un décodeur maison écrit en `def` passe), aucun suivi de valeur entre fichiers ou à travers les attributs d'objets, et l'analyse ne suit pas l'ordre d'exécution (une liaison dans une branche ne masque jamais le nom, ce qui peut signaler un appel jamais atteint).
 - ~~**Validation stricte des URLs**~~ : fait (`backend/analyzers/remote_install.py`). L'exception « installeur officiel » se décide sur l'hôte exact de chaque URL téléchargée, avec une liste fermée d'options, sans expansion du shell. Reste : une commande coupée sur plusieurs lignes par `\` n'est pas recollée, et une configuration de curl écrite de façon détournée (nom de variable assemblé) n'est pas vue.
 - **Supply-Chain enrichi** :
   - Interroger la base **OSV.dev** / GitHub Advisories pour les CVE connues sur les versions épinglées.
