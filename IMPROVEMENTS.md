@@ -41,7 +41,7 @@ Construire une vraie batterie de tests de sécurité qui ne valide pas seulement
 - **Analyse Python plus profonde** :
   - Suivre les chaînes construites via f-strings, `.format()`, `%`, listes/dictionnaires et fonctions utilitaires (`taint tracking` intra- et inter-procédural).
   - Détecter `getattr(__builtins__, ...)`, `__subclasses__()`, `codecs`/`zlib`/`xor` combinés.
-- **Validation stricte des URLs** : dans `static_ast.py` et `semantic_agent.py`, extraire l'URL complète et comparer `urlparse(url).hostname` (correspondance exacte ou sous-domaine légitime) au lieu d'un `in` sur la ligne brute pour `_OFFICIAL_INSTALLER_DOMAINS`.
+- ~~**Validation stricte des URLs**~~ : fait (`backend/analyzers/remote_install.py`). L'exception « installeur officiel » se décide sur l'hôte exact de chaque URL téléchargée, avec une liste fermée d'options, sans expansion du shell. Reste : une commande coupée sur plusieurs lignes par `\` n'est pas recollée, et une configuration de curl écrite de façon détournée (nom de variable assemblé) n'est pas vue.
 - **Supply-Chain enrichi** :
   - Interroger la base **OSV.dev** / GitHub Advisories pour les CVE connues sur les versions épinglées.
   - Vérifier l'âge du package, le nombre de téléchargements et les fichiers d'installation (`setup.py`/hooks) plutôt qu'un simple statut HTTP 200/404.

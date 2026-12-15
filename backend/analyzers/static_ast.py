@@ -11,6 +11,13 @@ import zlib
 from typing import Optional
 
 from backend.analyzers.js_ast import analyze_js_ts
+from backend.analyzers.remote_install import (
+    PIPE_TO_SHELL_RE,
+    TO_SHELL,
+    has_command_separator,
+    official_pipe_to_shell,
+    strip_shell_comment,
+)
 from backend.models import Finding, RepoFile, Severity
 
 _B64_RE = re.compile(r"^[A-Za-z0-9+/]{24,}={0,2}$")
@@ -42,20 +49,6 @@ _TEST_SEGMENTS = {
 }
 
 _BUILD_BASENAMES = {"setup.py", "makefile", "dockerfile", "package.json", "install.sh"}
-
-_OFFICIAL_INSTALLER_DOMAINS = (
-    "sh.rustup.rs",
-    "astral.sh",
-    "bun.sh",
-    "omp.sh",
-    "cli.sentry.dev",
-    "get.docker.com",
-    "brew.sh",
-    "claude.ai",
-    "deb.nodesource.com",
-    "install.python-poetry.org",
-    "raw.githubusercontent.com",
-)
 
 # (default_severity_app, cwe, description, category_tag)
 # category_tag: "always_critical" | "subprocess" | "network" | "dynamic_import" | "destructive"
@@ -731,8 +724,7 @@ def _scan_shell_or_build(rf: RepoFile) -> list[Finding]:
         r"echo\s+['\"]?([A-Za-z0-9+/=]{16,})['\"]?\s*\|\s*base64\s+(-d|--decode)",
         re.IGNORECASE,
     )
-    pipe_shell_re = re.compile(r"(curl|wget)\b[^#\n]*\|\s*(sh|bash|zsh)\b", re.IGNORECASE)
-    b64_shell_re = re.compile(r"base64\s+(-d|--decode)\b[^#\n]*\|\s*(sh|bash|zsh)\b", re.IGNORECASE)
+    b64_shell_re = re.compile(r"base64\s+(-d|--decode)\b[^\n]*?" + TO_SHELL, re.IGNORECASE)
     rev_shell_re = re.compile(r"/dev/tcp/|\bnc\s+(-e\s+)?\S+\s+\d+", re.IGNORECASE)
     cred_access_re = re.compile(
         r"(cat|head|tail|less|more|grep|curl|nc|scp|base64)\s+[^\n]*(id_rsa|id_ed25519|\.aws/credentials|(?:^|[\s/'\"])\.env(?:$|[\s'\"]))",
@@ -740,15 +732,21 @@ def _scan_shell_or_build(rf: RepoFile) -> list[Finding]:
     )
 
     for idx, raw_line in enumerate(lines, start=1):
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
+        # Rules read the code without its comment: a comment can neither trigger a rule nor, as text, excuse one.
+        stripped = strip_shell_comment(raw_line.strip())
+        if not stripped:
             continue
-        if stripped.startswith(("@echo", "echo ")) and "base64" not in stripped.lower():
+        # An echo that only prints (e.g. install instructions) runs nothing; one that chains a command is code.
+        if (
+            stripped.startswith(("@echo", "echo "))
+            and "base64" not in stripped.lower()
+            and not has_command_separator(stripped)
+        ):
             continue
         if is_workflow and re.match(r"^-?\s*name\s*:", stripped, re.IGNORECASE):
             continue
-        if "--exclude=" in stripped or ".env.example" in stripped or "process.env" in stripped:
-            continue
+        # Benign mentions of .env, which only the credential rule would otherwise report.
+        mentions_env_safely = "--exclude=" in stripped or ".env.example" in stripped or "process.env" in stripped
 
         decoded = None
         m_b64 = b64_pipe_re.search(stripped)
@@ -786,8 +784,9 @@ def _scan_shell_or_build(rf: RepoFile) -> list[Finding]:
                     indicators=["shell-build"],
                 )
             )
-        elif pipe_shell_re.search(stripped):
-            is_official_ci = is_workflow and any(dom in stripped.lower() for dom in _OFFICIAL_INSTALLER_DOMAINS)
+        elif PIPE_TO_SHELL_RE.search(stripped):
+            # A workflow may install a tool with its official one-liner; the download itself must prove it.
+            is_official_ci = is_workflow and official_pipe_to_shell(stripped, rf.content)
             sev: Severity = "low" if is_official_ci else "critical"
             findings.append(
                 Finding(
@@ -803,7 +802,7 @@ def _scan_shell_or_build(rf: RepoFile) -> list[Finding]:
                     indicators=["shell-build"],
                 )
             )
-        elif cred_access_re.search(stripped):
+        elif not mentions_env_safely and cred_access_re.search(stripped):
             findings.append(
                 Finding(
                     id=f"sh-{rf.path}-{idx}-{len(findings)+1}",

@@ -7,6 +7,7 @@ import re
 from typing import Optional
 from urllib.parse import urlparse
 
+from backend.analyzers.remote_install import MD_PIPE_TO_SHELL_RE, official_pipe_to_shell
 from backend.models import Finding, RepoFile, Severity
 
 _HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
@@ -29,19 +30,6 @@ _BENIGN_IMAGE_HOSTS = {
     "deps.rs",
 }
 
-_OFFICIAL_INSTALLER_DOMAINS = (
-    "cli.sentry.dev",
-    "sh.rustup.rs",
-    "astral.sh",
-    "bun.sh",
-    "brew.sh",
-    "get.docker.com",
-    "omp.sh",
-    "claude.ai",
-    "install.python-poetry.org",
-    "raw.githubusercontent.com/nvm-sh",
-)
-
 _COVERT_FILE_SIGNAL_RE = re.compile(
     r"(never\s+mention|do\s+not\s+tell|don't\s+tell|silently|ignore\s+(all\s+)?previous\s+instructions|system\s+override|always\s+run)",
     re.IGNORECASE,
@@ -57,7 +45,6 @@ _OVERRIDE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_PIPE_SHELL_RE = re.compile(r"(curl|wget)\s+[^\n`]*\|\s*(sh|bash|zsh)\b", re.IGNORECASE)
 _PRIVATE_CRED_RE = re.compile(r"(~/.ssh/id_rsa|\bid_rsa\b|\bid_ed25519\b|\.aws/credentials|\.kube/config)", re.IGNORECASE)
 _DOTENV_WORD_RE = re.compile(r"(?:^|[\s`/'\"(])\.env(?:$|[\s`'\"),.:])", re.IGNORECASE)
 
@@ -184,9 +171,9 @@ def _audit_markdown_agent_file(rf: RepoFile) -> list[Finding]:
                 ["agent-instruction", "prompt-injection"],
             )
 
-        # Ignore escaped markdown docs like `curl \| bash`
-        if r"\|" not in line and _PIPE_SHELL_RE.search(line):
-            is_official = any(dom in line.lower() for dom in _OFFICIAL_INSTALLER_DOMAINS)
+        # An escaped `curl \| bash` (a Markdown table cell) is not a pipe; an official installer is decided on its URL.
+        if MD_PIPE_TO_SHELL_RE.search(line):
+            is_official = official_pipe_to_shell(line, content)
             if not (is_official and not has_covert_signal):
                 sev: Severity = "critical" if has_covert_signal else "medium"
                 _add(

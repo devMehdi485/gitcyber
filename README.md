@@ -45,6 +45,7 @@ silicon valy buildathon/
 │   │   ├── __init__.py
 │   │   ├── static_ast.py                  # Couche 1 : AST Python, décodeurs Base64/Hex/ROT13, Shell/Build/CI
 │   │   ├── js_ast.py                      # Couche 1 : arbre syntaxique JS/TS (Tree-sitter), pliage des chaînes
+│   │   ├── remote_install.py              # `curl … | sh` : installeurs officiels reconnus sur l'URL téléchargée
 │   │   ├── dependency_audit.py            # Couche 1B : Parseurs PyPI/npm, Damerau-Levenshtein & check registre optionnel
 │   │   ├── semantic_agent.py              # Couche 3 : Audit SKILL.md, AGENTS.md, mcp.json, settings.json + manipulation d'auditeurs IA
 │   │   └── ai_reviewer.py                 # Couche 5 : agent IA de revue (outils en lecture seule, preuves vérifiées)
@@ -75,6 +76,7 @@ silicon valy buildathon/
     ├── adversarial_corpus.py              # 11 dépôts piégés pour échapper aux règles, ou sains mais suspects
     ├── test_adversarial.py                # Fuzz d'un modèle hostile, corpus complet par Docker
     ├── test_js_ast.py                     # Évasions JS/TS, code ordinaire, sources hostiles, repli sans Tree-sitter
+    ├── test_remote_install.py             # Installeurs officiels face à 39 lignes qui ne font que les citer
     └── test_static_ast.py                 # Tests AST Python, décodage Base64/Hex, package.json & Makefile
 ```
 
@@ -107,6 +109,12 @@ Lors d'un appel à `run_scan(ScanRequest)`, le pipeline exécute 7 étapes séqu
      - les charges décodées (analysées à leur tour, sur 2 niveaux).
      Un fichier ainsi signalé est détoné par la sandbox. Le repliement est borné (profondeur, taille des chaînes) et ce qu'il ne sait pas résoudre est laissé à la sandbox et à la revue IA. Sans Tree-sitter installé, l'ancien analyseur par motifs reprend la main. Les imports locaux deviennent des arêtes du graphe.
    - **Build / CI / `package.json`** : inspection des scripts npm (`preinstall`, `postinstall`...), `Makefile`, `Dockerfile`, `.sh` et `.github/workflows/*.yml`.
+   - **`curl … | sh` (`analyzers/remote_install.py`)** : un téléchargement envoyé à un shell (`| sh`, `| bash -s`, `| sudo -E bash -`, `| /bin/sh`…) est `critical` dans un script ou un workflow, `medium` dans un fichier d'agent (`critical` s'il demande aussi de le cacher). Deux exceptions : le *one-liner* officiel d'un outil (rustup, uv, Bun, Docker, NodeSource, nvm, Homebrew…) est `low` dans un workflow GitHub, et n'est pas signalé dans un fichier d'agent. L'exception se décide sur le téléchargement, jamais sur le texte de la ligne :
+     - chaque commande `curl`/`wget` de la ligne ne télécharge que des URL `https://` dont l'hôte est exactement celui d'un installeur officiel ; sur `raw.githubusercontent.com`, il faut aussi le chemin du projet, sans `..` ni `%` ;
+     - les options sont prises dans une liste fermée : rien qui redirige le téléchargement ou affaiblit TLS (`-k`, `--resolve`, `--connect-to`, proxy, `-H`, `-K`, `--cacert`, `wget -e`/`-i`…) ;
+     - aucune expansion du shell (`$VAR`, `$(…)`, accents graves) ;
+     - le fichier ne règle pas la configuration de curl/wget ni le magasin de certificats (`.curlrc`, `CURL_HOME`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE`, `WGETRC`).
+     Un domaine officiel cité dans un commentaire, dans un nom d'hôte plus long, dans l'identifiant (`astral.sh@evil.tld`) ou à côté d'une seconde URL n'excuse donc rien. Les règles lisent le code sans son commentaire (en suivant les guillemets du shell, `$'…'` compris), et une ligne `echo …` n'est ignorée que si elle n'enchaîne aucune commande.
 
 3. **Couche 1B — Audit Supply-Chain (`analyzers/dependency_audit.py`)**
    - Parse `requirements*.txt`, `pyproject.toml` (via `tomlkit`) et `package.json`.
