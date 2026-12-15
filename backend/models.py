@@ -138,6 +138,7 @@ class ScanReport(BaseModel):
     dependencies: list[DependencyItem] = Field(default_factory=list)
     sandbox_events: list[SandboxEvent] = Field(default_factory=list)
     sandbox_executed_files: list[str] = Field(default_factory=list)
+    sandbox_backend: Literal["docker", "local", "unavailable", "disabled"] = "disabled"
     mermaid_code: str
     files: list[FileSummary] = Field(default_factory=list)
     import_edges: list[tuple[str, str]] = Field(default_factory=list)

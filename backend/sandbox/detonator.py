@@ -9,10 +9,11 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from backend.models import Finding, RepoFile, SandboxEvent
-from backend.sandbox.canary import seed_canary_environment
+from backend.sandbox.canary import generate_canary_material, seed_canary_environment
+from backend.sandbox.docker_backend import docker_available, run_in_docker
 from backend.sandbox.sitecustomize_template import RUNNER_SOURCE, SITECUSTOMIZE_SOURCE
 
 _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
@@ -172,16 +173,62 @@ def _correlate_findings(
     return findings
 
 
-def detonate_repository(
-    files: list[RepoFile],
-    static_findings: list[Finding],
-    timeout_per_file: float = 4.0,
-) -> tuple[list[SandboxEvent], list[Finding], list[str]]:
-    """Materialize repo inside an isolated Canary Sandbox, execute Python targets, and capture hooks."""
-    targets = select_detonation_targets(files, static_findings)
-    if not targets:
-        return [], [], []
+SandboxBackend = Literal["docker", "local", "unavailable"]
 
+
+def resolve_backend(trusted: bool = False) -> SandboxBackend:
+    """Pick the detonation backend.
+
+    `GITCYBER_SANDBOX` controls the policy:
+      * ``auto`` (default): Docker when a daemon is reachable; otherwise the in-process
+        hook runner is used only for `trusted` input (the built-in demo repos), and
+        untrusted repositories are not executed at all.
+      * ``docker``: Docker only; never execute on the host.
+      * ``local``: always use the in-process hook runner (development only: this is
+        NOT a security boundary).
+    """
+    mode = os.environ.get("GITCYBER_SANDBOX", "auto").strip().lower()
+    if mode == "local":
+        return "local"
+    if docker_available():
+        return "docker"
+    if mode == "auto" and trusted:
+        return "local"
+    return "unavailable"
+
+
+def _materializable_files(files: list[RepoFile]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for rf in files:
+        rel = rf.path.replace("\\", "/").lstrip("/")
+        parts = rel.split("/")
+        if not rel or ".." in parts or any(p in ("", ".") for p in parts) or ":" in parts[0]:
+            continue
+        out[rel] = rf.content
+    return out
+
+
+def _timeout_event(rel_target: str, timeout_per_file: float) -> str:
+    return json.dumps(
+        {
+            "timestamp": 0.0,
+            "event_type": "RUNTIME_ERROR",
+            "severity": "medium",
+            "blocked": True,
+            "file_path": rel_target,
+            "line": None,
+            "target": rel_target,
+            "detail": f"Execution exceeded {timeout_per_file}s sandbox timeout and was terminated.",
+            "canary_tokens_hit": [],
+            "stack": [],
+        }
+    )
+
+
+def _run_local(
+    files: list[RepoFile], targets: list[str], timeout_per_file: float
+) -> tuple[list[str], list[str]]:
+    """In-process hook runner on the host. Development fallback only, not isolation."""
     sandbox_root = Path(tempfile.mkdtemp(prefix="gitcyber_sandbox_"))
     try:
         repo_dir = sandbox_root / "repo"
@@ -243,36 +290,89 @@ def detonate_repository(
                 )
             except subprocess.TimeoutExpired:
                 with events_log.open("a", encoding="utf-8") as fh:
-                    fh.write(
-                        json.dumps(
-                            {
-                                "timestamp": 0.0,
-                                "event_type": "RUNTIME_ERROR",
-                                "severity": "medium",
-                                "blocked": True,
-                                "file_path": rel_target,
-                                "line": None,
-                                "target": rel_target,
-                                "detail": f"Execution exceeded {timeout_per_file}s sandbox timeout and was terminated.",
-                                "canary_tokens_hit": [],
-                                "stack": [],
-                            }
-                        )
-                        + "\n"
-                    )
+                    fh.write(_timeout_event(rel_target, timeout_per_file) + "\n")
 
-        raw_events: list[SandboxEvent] = []
-        for line in events_log.read_text(encoding="utf-8", errors="ignore").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                raw_events.append(SandboxEvent.model_validate_json(line))
-            except Exception:
-                continue
-
-        events = _dedupe_events(raw_events)
-        findings = _correlate_findings(events)
-        return events, findings, executed
+        lines = events_log.read_text(encoding="utf-8", errors="ignore").splitlines()
+        return lines, executed
     finally:
         shutil.rmtree(sandbox_root, ignore_errors=True)
+
+
+def _sandbox_notice(idx: str, title: str, description: str, severity: str = "info") -> Finding:
+    return Finding(
+        id=f"sbx-{idx}",
+        layer="canary_sandbox",
+        severity=severity,
+        title=title,
+        description=description,
+        file_path="<sandbox>",
+        line=None,
+        code_snippet=None,
+        cwe=None,
+        indicators=["sandbox-status", idx],
+    )
+
+
+def detonate_repository(
+    files: list[RepoFile],
+    static_findings: list[Finding],
+    timeout_per_file: float = 4.0,
+    backend: Optional[SandboxBackend] = None,
+) -> tuple[list[SandboxEvent], list[Finding], list[str]]:
+    """Execute the highest-priority Python targets inside the Canary Sandbox and capture hooks.
+
+    `backend` defaults to `resolve_backend(trusted=False)`, i.e. Docker or nothing.
+    """
+    targets = select_detonation_targets(files, static_findings)
+    if not targets:
+        return [], [], []
+
+    backend = backend or resolve_backend(trusted=False)
+
+    if backend == "unavailable":
+        return [], [
+            _sandbox_notice(
+                "skipped",
+                "Canary Sandbox Skipped: Docker Unavailable",
+                "Runtime detonation was not performed because no Docker daemon is reachable and "
+                "this repository is untrusted. Start Docker (or set GITCYBER_SANDBOX=local for "
+                "development only) to detonate it. Only static, dependency and semantic layers ran.",
+            )
+        ], []
+
+    extra_findings: list[Finding] = []
+    if backend == "docker":
+        canary = generate_canary_material()
+        raw_lines, executed, error = run_in_docker(
+            _materializable_files(files),
+            targets,
+            canary,
+            SITECUSTOMIZE_SOURCE,
+            RUNNER_SOURCE,
+            timeout_per_file=timeout_per_file,
+        )
+        if error:
+            extra_findings.append(
+                _sandbox_notice(
+                    "error",
+                    "Canary Sandbox Container Failed",
+                    f"The isolated detonation did not complete: {error}",
+                    severity="medium",
+                )
+            )
+    else:
+        raw_lines, executed = _run_local(files, targets, timeout_per_file)
+
+    raw_events: list[SandboxEvent] = []
+    for line in raw_lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            raw_events.append(SandboxEvent.model_validate_json(line))
+        except Exception:
+            continue
+
+    events = _dedupe_events(raw_events)
+    findings = _correlate_findings(events) + extra_findings
+    return events, findings, executed

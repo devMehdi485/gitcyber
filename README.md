@@ -45,9 +45,10 @@ silicon valy buildathon/
 │   │   └── semantic_agent.py              # Couche 3 : Audit SKILL.md, AGENTS.md, mcp.json, settings.json + LLM optionnel
 │   └── sandbox/
 │       ├── __init__.py
-│       ├── canary.py                      # Génération & dépôt des faux secrets canaris (.env, id_rsa, .aws/credentials)
+│       ├── canary.py                      # Génération des faux secrets canaris (.env, id_rsa, .aws/credentials)
+│       ├── docker_backend.py              # Conteneur Docker verrouillé (sans réseau, lecture seule, sans capabilities)
 │       ├── sitecustomize_template.py      # Template sitecustomize.py (hooks builtins.open, socket, urllib, subprocess...)
-│       └── detonator.py                   # Sélection des cibles .py, exécution isolée en subprocess & corrélation
+│       └── detonator.py                   # Sélection des cibles .py, choix du backend (docker/local) & corrélation
 ├── frontend/
 │   ├── index.html                         # Interface Cyber-Lab (Tailwind CDN + Mermaid.js v11 CDN)
 │   ├── styles.css                         # Thème sombre, grille cyber, surlignage de lignes
@@ -89,11 +90,13 @@ Lors d'un appel à `run_scan(ScanRequest)`, le pipeline exécute 6 étapes séqu
    - Repère les commentaires HTML cachés suspects, caractères Unicode à largeur nulle, images Markdown à paramètres d'exfiltration (hors hébergeurs de badges connus), directives d'override de prompt et serveurs MCP / hooks lançant des commandes shell dangereuses.
    - Si `enable_llm=True` et qu'une clé `OPENAI_API_KEY` ou `GEMINI_API_KEY` est définie, envoie jusqu'à 4 fichiers d'instructions à l'API correspondante (timeout 8s).
 
-5. **Couche 2 — Détonation Canary Sandbox (`sandbox/detonator.py`)**
+5. **Couche 2 — Détonation Canary Sandbox (`sandbox/detonator.py`, `sandbox/docker_backend.py`)**
    - Sélectionne jusqu'à 8 fichiers `.py` prioritaires (`setup.py`, entrypoints, fichiers ayant des alertes statiques).
-   - Crée un dossier temporaire isolé (`repo/`, `home/`, `hooks/`, `tmp/`, `events.jsonl`), y écrit les fichiers du dépôt et dépose des secrets canaris uniques (`canary.py`).
-   - Lance chaque cible dans un sous-processus Python (`timeout=4.0s`) avec un environnement épuré (`HOME`/`USERPROFILE` redirigés vers `home/`, `PYTHONPATH` préfixé par `hooks/` pour charger `sitecustomize.py`).
-   - `sitecustomize.py` intercepte `builtins.open`, `io.open`, `socket.*`, `urllib.request.urlopen`, `http.client.HTTPConnection.request`, `subprocess.Popen`, `os.system`, `os.popen`, `os.remove`, `os.unlink`, `shutil.rmtree`, enregistre les événements dans `events.jsonl` avec `fichier:ligne`, bloque le réseau/shell/hors-racine par `PermissionError` et corrèle les lectures canaris suivies de tentatives de sortie.
+   - **Backend `docker` (par défaut)** : un conteneur jetable par scan (`python:3.12-slim`) lancé avec `--network none`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--user 65534:65534` (`nobody`), `--pids-limit 128`, `--memory 512m`, `--cpus 1`, `--ipc none`, et des `tmpfs` `noexec,nosuid` pour `/sandbox` et `/tmp`. Aucun dossier de l'hôte n'est monté et aucune variable d'environnement de l'hôte n'est transmise : les fichiers du dépôt, les secrets canaris et les hooks arrivent par `stdin` dans un bundle JSON ; le résultat repart sur `stdout`, encadré par un nonce aléatoire connu seulement de l'orchestrateur interne. C'est le noyau qui bloque réseau, écriture et escalade ; les hooks ne servent plus qu'à **tracer** (fichier:ligne, cible, jeton canari).
+   - Chaque cible tourne dans son propre groupe de processus (`timeout=4.0s`), tué après exécution pour éliminer les processus d'arrière-plan. Une limite de temps globale détruit le conteneur (`docker rm -f`) s'il dépasse.
+   - Si une dépendance tierce n'est pas installée, le runner relance la cible avec des modules factices (`_MissingDependencyFinder`) afin que la charge placée après les `import` s'exécute quand même.
+   - `sitecustomize.py` intercepte `builtins.open`, `io.open`, `socket.*`, `urllib.request.urlopen`, `http.client.HTTPConnection.request`, `subprocess.Popen`, `os.system`, `os.popen`, `os.remove`, `os.unlink`, `shutil.rmtree`, enregistre les événements dans `events.jsonl` avec `fichier:ligne` et corrèle les lectures canaris suivies de tentatives de sortie.
+   - **Politique (`GITCYBER_SANDBOX`)** : `auto` (défaut) = Docker si disponible ; sinon seuls les dépôts démo intégrés sont exécutés avec les hooks locaux, et les dépôts GitHub réels **ne sont pas exécutés** (alerte `info` « Canary Sandbox Skipped »). `docker` = jamais d'exécution sur l'hôte. `local` = hooks sur l'hôte, développement uniquement (**pas une isolation**). Le backend utilisé est renvoyé dans `ScanReport.sandbox_backend` et affiché dans l'onglet Sandbox.
 
 6. **Graphe, Score & Cache (`graph_builder.py`, `scoring.py`, `pipeline.py`)**
    - `compute_score()` soustrait des pénalités plafonnées par couche (`static_penalty <= 45`, `dependency_penalty <= 30`, `semantic_penalty <= 35`, `sandbox_penalty <= 60`) pour produire un score `0–100` et un verdict (`SAFE`, `LOW RISK`, `SUSPICIOUS`, `CRITICAL THREAT`).
@@ -129,6 +132,9 @@ Toutes les variables sont **optionnelles** (le cœur fonctionne hors-ligne sur l
 | `GITCYBER_OPENAI_MODEL` | Modèle OpenAI utilisé (défaut : `gpt-4o-mini`). |
 | `GEMINI_API_KEY` | Active l'audit sémantique LLM optionnel via Google Gemini si `OPENAI_API_KEY` n'est pas défini. |
 | `GITCYBER_GEMINI_MODEL` | Modèle Gemini utilisé (défaut : `gemini-2.0-flash`). |
+| `GITCYBER_SANDBOX` | `auto` (défaut), `docker` ou `local`. Voir Couche 2 ci-dessus. |
+| `GITCYBER_SANDBOX_IMAGE` | Image Docker de détonation (défaut : `python:3.12-slim`, téléchargée au premier scan). |
+| `GITCYBER_DOCKER_RUNTIME` | Runtime Docker optionnel, ex. `runsc` pour gVisor (noyau en espace utilisateur entre le conteneur et l'hôte). |
 
 ---
 
@@ -137,6 +143,9 @@ Toutes les variables sont **optionnelles** (le cœur fonctionne hors-ligne sur l
 ```powershell
 # Installation des dépendances
 pip install -r requirements.txt
+
+# Docker Desktop / Docker Engine doit tourner pour détoner des dépôts réels
+docker pull python:3.12-slim
 
 # Lancer le serveur web (interface + API)
 python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload

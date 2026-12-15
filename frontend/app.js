@@ -308,12 +308,30 @@ function renderSandboxTab(report) {
     ? report.sandbox_executed_files.map((f) => `<code class="px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300">${escapeHtml(f)}</code>`).join(" ")
     : '<span class="text-slate-500">None</span>';
 
+  const backendLabels = {
+    docker: ["Docker isolated (no network · read-only · no capabilities)", "text-emerald-300 border-emerald-500/40"],
+    local: ["Local hooks only (dev mode, NOT isolated)", "text-amber-300 border-amber-500/40"],
+    unavailable: ["Skipped: Docker unavailable", "text-amber-300 border-amber-500/40"],
+    disabled: ["Disabled", "text-slate-400 border-slate-700"],
+  };
+  const [backendText, backendCls] = backendLabels[report.sandbox_backend] || backendLabels.disabled;
+
   const header = `
     <div class="rounded-xl bg-[#050810] border border-slate-800 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+      <div class="w-full"><span class="text-slate-400">Sandbox backend:</span> <span class="px-1.5 py-0.5 rounded border ${backendCls}">${escapeHtml(backendText)}</span></div>
       <div><span class="text-slate-400">Detonated Python targets:</span> ${execList}</div>
       <div class="text-slate-400">Blocked syscalls: <strong class="text-red-400">${report.stats.blocked_syscalls || 0}</strong> • Canary hits: <strong class="text-purple-400">${report.stats.canary_hits || 0}</strong></div>
     </div>
   `;
+
+  if (report.sandbox_backend === "unavailable" || report.sandbox_backend === "disabled") {
+    el.innerHTML = header + `<div class="rounded-xl border border-amber-500/30 bg-amber-950/20 p-5 text-sm text-amber-300">No runtime detonation was performed for this scan. ${
+      report.sandbox_backend === "unavailable"
+        ? "Untrusted repositories are only executed inside a Docker container, and no Docker daemon was reachable."
+        : "The Canary Sandbox was disabled for this scan."
+    } Results come from the static, dependency and semantic layers only.</div>`;
+    return;
+  }
 
   if (!report.sandbox_events.length) {
     el.innerHTML = header + `<div class="rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-5 text-sm text-emerald-300">Zero malicious syscalls, canary accesses, or outbound network attempts recorded during sandbox detonation.</div>`;

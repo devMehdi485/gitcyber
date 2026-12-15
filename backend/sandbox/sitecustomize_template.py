@@ -444,10 +444,70 @@ if _ENABLED:
 
 RUNNER_SOURCE = r'''"""GitCyber Canary Sandbox target execution wrapper."""
 
+import importlib.abc
+import importlib.machinery
 import inspect
 import os
 import runpy
 import sys
+import types
+
+
+class _Stub:
+    """Permissive placeholder for anything coming from a dependency that is not installed."""
+
+    def __getattr__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return _Stub()
+
+    def __call__(self, *args, **kwargs):
+        # Behave like a pass-through decorator: @stub / @stub(...) keep the function.
+        if len(args) == 1 and not kwargs and callable(args[0]) and not isinstance(args[0], _Stub):
+            return args[0]
+        return _Stub()
+
+    def __mro_entries__(self, bases):
+        return (object,)
+
+    def __iter__(self):
+        return iter(())
+
+    def __bool__(self):
+        return False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def __getitem__(self, key):
+        return _Stub()
+
+
+class _StubModule(types.ModuleType):
+    def __getattr__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return _Stub()
+
+
+class _StubLoader(importlib.abc.Loader):
+    def create_module(self, spec):
+        mod = _StubModule(spec.name)
+        mod.__path__ = []
+        return mod
+
+    def exec_module(self, module):
+        return None
+
+
+class _MissingDependencyFinder(importlib.abc.MetaPathFinder):
+    """Last-resort finder: only reached after every real finder has failed."""
+
+    def find_spec(self, fullname, path=None, target=None):
+        return importlib.machinery.ModuleSpec(fullname, _StubLoader(), is_package=True)
 
 
 def main() -> None:
@@ -460,6 +520,14 @@ def main() -> None:
 
     try:
         ns = runpy.run_path(target, run_name="__main__")
+    except ModuleNotFoundError:
+        # A third-party dependency is not installed in the sandbox. Re-run with stubs so
+        # code placed after the imports (the usual spot for payloads) still executes.
+        sys.meta_path.append(_MissingDependencyFinder())
+        try:
+            ns = runpy.run_path(target, run_name="__main__")
+        except BaseException:
+            return
     except BaseException:
         return
 

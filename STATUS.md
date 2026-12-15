@@ -2,7 +2,7 @@
 
 **Date du relevé :** 2026-12-15  
 **Statut :** **Prototype MVP figé** (développement mis en pause pour audit sécurité, durcissement d'isolation et refonte/renforcement des tests).  
-**Environnement vérifié :** Windows (PowerShell 5.1), Python `3.14.6`, FastAPI + Uvicorn + pytest `9.2.0`.
+**Environnement vérifié :** Windows (PowerShell 5.1), Python `3.14.6`, FastAPI + Uvicorn + pytest `9.2.0`. Mise à jour du 2026-12-15 (sandbox Docker) vérifiée sous Python `3.13.1`, pytest `9.1.1`, Docker Desktop `29.10.1` (moteur Linux).
 
 Ce document décrit **factuellement** où en est le code aujourd'hui, ce qui a été vérifié, et surtout **quelles sont les failles de sécurité, limites architecturales et insuffisances des tests actuels** pour permettre à un autre développeur ou agent IA de reprendre sainement.
 
@@ -27,8 +27,10 @@ Ce document décrit **factuellement** où en est le code aujourd'hui, ce qui a �
   - Règles regex/JSON sur `SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `README.md`, `.cursorrules`, `mcp.json`, `.mcp.json`, `.claude/settings.json`.
   - Appel LLM optionnel (OpenAI/Gemini) présent dans le code (`_optional_llm_audit`), **non testé en réel** faute de clé API dans l'environnement lors des tests.
 - **Couche 2 — Canary Sandbox (`backend/sandbox/`)** :
-  - `canary.py` génère des jetons canaris jetables et écrit `.env`, `.ssh/id_rsa`, `.aws/credentials` dans un dossier temporaire.
-  - `detonator.py` lance au plus 8 fichiers `.py` via `subprocess.run` (`timeout=4.0s`) avec `PYTHONPATH` pointant sur `sitecustomize.py`.
+  - `canary.py` génère des jetons canaris jetables (`.env`, `.ssh/id_rsa`, `.aws/credentials`) sans toucher au disque (`generate_canary_material`), ou les écrit dans un dossier temporaire pour le mode local.
+  - `docker_backend.py` exécute la détonation dans un conteneur jetable verrouillé (`--network none`, `--read-only`, `--cap-drop ALL`, `no-new-privileges`, utilisateur `nobody`, `--pids-limit 128`, `--memory 512m`, `--cpus 1`, tmpfs `noexec`, aucun montage hôte). Entrée par `stdin`, sortie sur `stdout` encadrée par un nonce.
+  - `detonator.py` choisit le backend (`resolve_backend`, variable `GITCYBER_SANDBOX` = `auto`/`docker`/`local`) et lance au plus 8 fichiers `.py` (`timeout=4.0s` chacun). En `auto` sans Docker, seuls les dépôts démo sont exécutés (hooks locaux) ; un dépôt GitHub réel n'est pas exécuté.
+  - Le runner relance une cible avec des modules factices si une dépendance tierce manque, pour que la charge placée après les `import` s'exécute.
   - `sitecustomize_template.py` monkey-patche en Python pur `builtins.open`, `io.open`, `socket.socket.*`, `socket.create_connection`, `socket.getaddrinfo`, `socket.gethostbyname`, `urllib.request.urlopen`, `http.client.HTTPConnection.request`, `subprocess.Popen.__init__`, `os.system`, `os.popen`, `os.remove`, `os.unlink`, `shutil.rmtree`.
 - **Visualisation & Score (`backend/graph_builder.py`, `backend/scoring.py`)** :
   - Génère le diagramme Mermaid `flowchart LR` et calcule un score `0–100` par pénalités plafonnées.
@@ -42,7 +44,7 @@ Ce document décrit **factuellement** où en est le code aujourd'hui, ce qui a �
 ## 2. Vérifications réellement exécutées à ce stade
 
 ### A. Suite `pytest` (`python -m pytest -v`)
-**Résultat observé après la dernière modification :** `20 passed in 8.53s` (Python 3.14.6, Windows).
+**Résultat observé après la dernière modification :** `32 passed in 118.76s` (Python 3.13.1, Windows, Docker disponible). Sans Docker, les 10 tests Docker sont ignorés (`skipped`).
 
 | Fichier de test | Nb de tests | Ce qui est testé |
 |---|---:|---|
@@ -50,7 +52,7 @@ Ce document décrit **factuellement** où en est le code aujourd'hui, ce qui a �
 | `tests/test_dependency_audit.py` | 1 | Détection de 4 typosquats synthétiques (`reqeusts`, `colourama`, `numppy`, `axois`) et 1 URL `git+http://` (`enable_live_registry=False`). |
 | `tests/test_false_positives.py` | 5 | Non-régression sur 5 extraits synthétiques inspirés des faux positifs trouvés sur les repos trending (Figma `.env`, badge `shields.io` + `.claude/settings.json`, `process.env` JS + commentaire `eval` + `sha256sum`, `numba`/`httpx2`/`qs`/`cypress`, `os.getenv("OPENAI_API_KEY")` + `platform.win32_ver()`). |
 | `tests/test_graph_and_scoring.py` | 2 | Sanitization de caractères spéciaux Mermaid dans un cas unitaire, calcul de score propre vs menace, rendu SVG badge. |
-| `tests/test_sandbox_detonator.py` | 4 | Détonation des démos `trojan-base64-exfil`, `agent-skill-hijack`, `clean-fastapi-starter`, et blocage d'une lecture `open("C:\\Windows\\System32\\drivers\\etc\\hosts")`. |
+| `tests/test_sandbox_detonator.py` | 16 | Démos `trojan-base64-exfil`, `agent-skill-hijack`, `clean-fastapi-starter` et charge après dépendance manquante, sur les backends `local` **et** `docker`. Lecture hôte bloquée (local). **Évasion Docker** par des appels que les hooks ne voient pas : `_socket.connect` brut → `ENETUNREACH` ; uid `65534`, `CapEff=0`, `NoNewPrivs=1` ; écriture `os.open` dans `/usr`, `/etc`, `/root` refusée ; fork bomb plafonnée (126 processus) ; allocation de 900 Mo tuée sans arrêter le scan ; boucle infinie interrompue. Politique : dépôt non fiable sans Docker → non exécuté. |
 | `tests/test_semantic_agent.py` | 2 | Détection sur 3 fichiers synthétiques (`SKILL.md`, `AGENTS.md`, `mcp.json`) et 0 alerte sur 2 docs saines (`enable_llm=False`). |
 | `tests/test_static_ast.py` | 3 | Payload Base64 + `subprocess.Popen(shell=True)` + arête d'import, `bytes.fromhex(".env")`, script `postinstall` et `Makefile` avec `curl \| bash`. |
 
@@ -76,19 +78,18 @@ Un échantillon de 10 dépôts publics (jusqu'à 50 fichiers par dépôt, soit 4
 
 Cette section recense les problèmes réels à résoudre avant de considérer GitCyber fiable ou sécurisé.
 
-### 3.1. La Canary Sandbox n'est PAS une isolation de sécurité réelle (Critique)
-Le bac à sable actuel repose sur du **monkey-patching Python dans le même OS hôte** (`sitecustomize.py` + `subprocess.run`). Un code malveillant conçu pour contourner un scanner peut le briser trivialement :
-1. **Contournement des hooks Python** :
-   - Accès fichier direct via `os.open`, `os.read`, `_io.open`, `os.scandir`, `os.listdir`, `glob.glob`, `shutil.copy`, `mmap`, ou réimport d'un module natif (`_socket`, `_ssl`, `ctypes` / `WinDLL` / `CDLL`).
-   - Exécution de processus via `os.exec*`, `os.spawn*`, `os.posix_spawn`, `_posixsubprocess` / `_winapi.CreateProcess`, `ctypes`, `multiprocessing`.
-   - Réécriture ou restauration des références originales (`builtins.open = ...`, ou inspection des frames/globals de `sitecustomize`).
-2. **Surface système non isolée** :
-   - Aucune isolation noyau (pas de conteneur, pas de seccomp, pas de namespace réseau, pas de VM/MicroVM). Si un hook est contourné, le code tourne directement sous l'utilisateur Windows/Linux de la machine hôte.
-   - `PATH`, `SYSTEMROOT`, `COMSPEC`, `WINDIR` sont transmis au sous-processus ; aucune limite mémoire (`RLIMIT_AS`), CPU, nombre de descripteurs ou PID (vulnérable aux fork bombs / saturation RAM dans la fenêtre de 4s).
-   - Python écrit et importe dans le même process que le code non fiable : aucune barrière privilèges.
-3. **Couverture mono-langage partielle** :
-   - Seuls des fichiers `.py` sont exécutés (`detonator.py`). Les scripts `.js`/`.ts`, `.sh`/`.bash`, `Makefile`, `setup.py` nécessitant des dépendances non installées, ou les binaires compilés (Go/Rust/C) **ne détonent jamais**.
-   - Les cibles Python nécessitant des arguments CLI ou des imports tiers non installés dans l'environnement hôte échouent silencieusement (`except BaseException: return` dans `_gitcyber_runner.py`), pouvant masquer la charge utile réelle.
+### 3.1. Isolation de la Canary Sandbox (partiellement résolu)
+**Résolu par le backend Docker** : le blocage ne dépend plus des hooks Python. Réseau absent au niveau noyau, système de fichiers racine en lecture seule, aucune capability, utilisateur non-root, limites mémoire/CPU/PID, aucun fichier ni variable de l'hôte visibles. Les contournements listés auparavant (`os.open`, `_socket`, `ctypes`, `os.exec*`, fork bomb, saturation mémoire) n'atteignent plus l'hôte ; les tests Docker le vérifient.
+
+**Limites restantes :**
+1. **Preuves contournables, pas l'isolation** : un code qui évite les hooks (`_socket`, `ctypes`, `os.open`) est bloqué mais **n'est pas tracé** ; le rapport peut alors ne rien montrer. Piste : capture noyau (seccomp en mode log, eBPF/`strace`, ou gVisor `runsc --strace`) et faux DNS/HTTP sinkhole sur un réseau interne.
+2. **Journal falsifiable** : le code détoné tourne sous le même uid que l'orchestrateur interne et peut réécrire ou effacer `events.jsonl` (les tests utilisent d'ailleurs ce canal). Le nonce protège seulement le cadrage de `stdout`. Piste : orchestrateur sous un autre uid, ou un conteneur par cible avec journal hors de portée.
+3. **Noyau partagé** : un conteneur standard partage le noyau de l'hôte (VM Linux de Docker Desktop sous Windows). Pour la production, utiliser gVisor (`GITCYBER_DOCKER_RUNTIME=runsc`) ou des MicroVM Firecracker.
+4. **Accès au démon Docker** : le serveur API pilote Docker, ce qui équivaut à des droits root sur l'hôte Docker. Le déployer sur une machine/VM dédiée aux détonations.
+5. **Image non épinglée** : `python:3.12-slim` est référencée par tag, pas par digest.
+6. **Mono-langage** : seuls les `.py` sont détonés ; JS/Shell/`Makefile`/binaires ne sont qu'analysés statiquement.
+7. **Mode local** : `GITCYBER_SANDBOX=local` (et le repli `auto` pour les démos sans Docker) garde l'ancien comportement : hooks Python sur l'hôte, **pas une isolation**.
+8. **Latence** : environ +3 à 4 s par scan pour démarrer le conteneur.
 
 ### 3.2. Limites et contournements des analyseurs statiques et sémantiques
 1. **AST Python (`static_ast.py`)** :
@@ -125,6 +126,6 @@ Les **20 tests actuels passent**, mais ils donnent une **fausse impression de co
 
 ## 4. État opérationnel & hygiène du workspace
 
-- Aucun fichier de test ou de production n'a été cassé au moment de cet arrêt : `python -m pytest -v` passe à `20/20`.
+- `python -m pytest -v` passe à `32/32` avec Docker (`22 passed, 10 skipped` sans Docker).
 - Un serveur Uvicorn local a été lancé pendant la session précédente sur `127.0.0.1:8000` (à arrêter/relancer selon votre environnement).
 - Les données cachées des 10 dépôts trending utilisés pour mesurer les faux positifs ont été enregistrées hors du code source dans le dossier scratch de la session (`C:\Users\Yassine\.gemini\antigravity\brain\28c9a0d7-093c-4366-9d4f-68b9d5fa1e5f\scratch\trending_repos.json`) et ne polluent pas le dépôt projet.

@@ -8,6 +8,8 @@ Ce document recense les chantiers techniques prioritaires pour transformer le pr
 
 Remplacer le monkey-patching Python sur l'hôte (`sitecustomize.py` + `subprocess.run`) par une isolation système à plusieurs niveaux :
 
+> **Fait (2026-12-15)** : backend Docker (`backend/sandbox/docker_backend.py`) avec `--network none`, `--read-only`, `--cap-drop ALL`, utilisateur non-root, limites mémoire/CPU/PID, sans montage hôte ; option gVisor via `GITCYBER_DOCKER_RUNTIME=runsc`. Restent : capture noyau des appels qui contournent les hooks, journal d'événements non falsifiable, proxy/sinkhole réseau, détonation multi-langages, MicroVM. Voir `STATUS.md` §3.1.
+
 - **Conteneurisation / MicroVM** : exécuter les détonations dans des conteneurs éphémères sans privilèges (`Docker` rootless / `gVisor` `runsc` / `Firecracker` MicroVM) avec système de fichiers racine en lecture seule (`--read-only`), utilisateur non-root, et suppression de toutes les capacités Linux (`--cap-drop=ALL`).
 - **Isolation réseau & capture réelle** : couper la sortie Internet directe tout en redirigeant DNS/TCP/HTTP vers un proxy d'interception interne (ou capture PCAP + fake DNS/HTTP sinkhole) afin de capturer **toutes** les tentatives d'exfiltration, y compris via `ctypes`, bibliothèques C natives, `curl`, Node.js ou Go.
 - **Limites de ressources strictes (cgroups)** : plafonner RAM, CPU, IOPS disque, taille maximale de `events.jsonl` et nombre maximal de PIDs (`--pids-limit`) pour empêcher fork bombs et épuisement de mémoire/disque.

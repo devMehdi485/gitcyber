@@ -21,7 +21,7 @@ from backend.models import (
     ScanReport,
     ScanRequest,
 )
-from backend.sandbox.detonator import detonate_repository
+from backend.sandbox.detonator import detonate_repository, resolve_backend
 from backend.scoring import compute_score
 
 ProgressCallback = Optional[Callable[[dict], Awaitable[None]]]
@@ -101,10 +101,18 @@ async def run_scan(request: ScanRequest, progress_cb: ProgressCallback = None) -
     sandbox_events = []
     sandbox_findings: list[Finding] = []
     executed_files: list[str] = []
+    sandbox_backend = "disabled"
     if request.enable_sandbox:
-        await _emit(progress_cb, "sandbox", 85, "Detonating modules inside isolated Canary Sandbox...")
+        # Built-in demo repos are trusted fixtures; anything fetched from GitHub is not.
+        sandbox_backend = await asyncio.to_thread(resolve_backend, is_demo)
+        label = {
+            "docker": "isolated Docker container (no network, read-only, no capabilities)",
+            "local": "local hook runner (development mode, not isolated)",
+            "unavailable": "nothing: Docker is unavailable, runtime detonation skipped",
+        }[sandbox_backend]
+        await _emit(progress_cb, "sandbox", 85, f"Detonating modules inside Canary Sandbox: {label}...")
         sandbox_events, sandbox_findings, executed_files = await asyncio.to_thread(
-            detonate_repository, files, static_findings
+            detonate_repository, files, static_findings, 4.0, sandbox_backend
         )
     else:
         await _emit(progress_cb, "sandbox", 85, "Canary Sandbox skipped (disabled by user)...")
@@ -152,6 +160,7 @@ async def run_scan(request: ScanRequest, progress_cb: ProgressCallback = None) -
         dependencies=dependencies,
         sandbox_events=sandbox_events,
         sandbox_executed_files=executed_files,
+        sandbox_backend=sandbox_backend,
         mermaid_code=mermaid_code,
         files=file_summaries,
         import_edges=import_edges,
