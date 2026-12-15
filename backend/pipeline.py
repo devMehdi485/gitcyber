@@ -1,0 +1,164 @@
+"""End-to-end GitCyber 6-stage audit & Canary Sandbox detonation orchestrator."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+import time
+from typing import Awaitable, Callable, Optional
+import uuid
+
+from backend.analyzers.dependency_audit import audit_dependencies
+from backend.analyzers.semantic_agent import analyze_semantic_agent
+from backend.analyzers.static_ast import analyze_static_ast
+from backend.github_ingestor import fetch_repository
+from backend.graph_builder import build_security_graph
+from backend.models import (
+    FileSummary,
+    Finding,
+    RepoFile,
+    RiskLevel,
+    ScanReport,
+    ScanRequest,
+)
+from backend.sandbox.detonator import detonate_repository
+from backend.scoring import compute_score
+
+ProgressCallback = Optional[Callable[[dict], Awaitable[None]]]
+
+# In-memory cache of most recent reports keyed by repo slug (lowercase) and scan_id
+SCAN_CACHE: dict[str, ScanReport] = {}
+
+_SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+_MAX_UI_FILE_CHARS = 25_000
+
+
+async def _emit(cb: ProgressCallback, stage: str, percent: int, message: str) -> None:
+    if cb is not None:
+        await cb({"stage": stage, "percent": percent, "message": message})
+
+
+def _build_file_summaries(
+    repo_files: list[RepoFile],
+    findings: list[Finding],
+) -> list[FileSummary]:
+    by_path: dict[str, list[Finding]] = {}
+    for f in findings:
+        by_path.setdefault(f.file_path.replace("\\", "/"), []).append(f)
+
+    summaries: list[FileSummary] = []
+    for rf in repo_files:
+        norm = rf.path.replace("\\", "/")
+        f_list = by_path.get(norm, [])
+        risk: RiskLevel = "safe"
+        if any(x.severity == "critical" for x in f_list):
+            risk = "malicious"
+        elif any(x.severity in {"high", "medium"} for x in f_list):
+            risk = "warning"
+
+        flagged = sorted({x.line for x in f_list if x.line is not None})
+        content = rf.content
+        if len(content) > _MAX_UI_FILE_CHARS:
+            content = content[:_MAX_UI_FILE_CHARS] + "\n\n... [truncated for preview] ..."
+
+        summaries.append(
+            FileSummary(
+                path=norm,
+                category=rf.category,
+                language=rf.language,
+                size=rf.size,
+                risk=risk,
+                finding_count=len(f_list),
+                flagged_lines=flagged,
+                content=content,
+            )
+        )
+
+    summaries.sort(key=lambda s: (0 if s.risk == "malicious" else (1 if s.risk == "warning" else 2), s.path))
+    return summaries
+
+
+async def run_scan(request: ScanRequest, progress_cb: ProgressCallback = None) -> ScanReport:
+    """Execute the full 6-stage GitCyber pipeline and return a complete ScanReport."""
+    t0 = time.perf_counter()
+
+    await _emit(progress_cb, "ingestion", 15, f"Mapping repository tree for {request.repo_url}...")
+    repo_name, canonical_url, branch, is_demo, files = await fetch_repository(
+        request.repo_url, max_files=request.max_files
+    )
+
+    await _emit(progress_cb, "static_ast", 35, f"Running recursive AST & obfuscation scan across {len(files)} files...")
+    static_findings, import_edges = await asyncio.to_thread(analyze_static_ast, files)
+
+    await _emit(progress_cb, "dependencies", 50, "Auditing supply-chain manifests & typosquatting...")
+    dependencies, dep_findings = await audit_dependencies(
+        files, enable_live_registry=request.enable_live_registry
+    )
+
+    await _emit(progress_cb, "semantic", 65, "Scanning SKILL.md, AGENTS.md & MCP configs for prompt injection...")
+    semantic_findings = await analyze_semantic_agent(files, enable_llm=request.enable_llm)
+
+    sandbox_events = []
+    sandbox_findings: list[Finding] = []
+    executed_files: list[str] = []
+    if request.enable_sandbox:
+        await _emit(progress_cb, "sandbox", 85, "Detonating modules inside isolated Canary Sandbox...")
+        sandbox_events, sandbox_findings, executed_files = await asyncio.to_thread(
+            detonate_repository, files, static_findings
+        )
+    else:
+        await _emit(progress_cb, "sandbox", 85, "Canary Sandbox skipped (disabled by user)...")
+
+    await _emit(progress_cb, "graph", 95, "Synthesizing Mermaid.js attack-chain graph & trust score...")
+
+    all_findings = static_findings + dep_findings + semantic_findings + sandbox_findings
+    all_findings.sort(key=lambda f: (_SEV_ORDER.get(f.severity, 9), f.file_path, f.line or 0))
+
+    file_summaries = _build_file_summaries(files, all_findings)
+    score = compute_score(all_findings, dependencies, sandbox_events)
+    mermaid_code = build_security_graph(
+        repo_name=repo_name,
+        files=file_summaries,
+        findings=all_findings,
+        dependencies=dependencies,
+        sandbox_events=sandbox_events,
+        import_edges=import_edges,
+    )
+
+    duration_ms = int((time.perf_counter() - t0) * 1000)
+    scan_id = uuid.uuid4().hex[:12]
+
+    stats = {
+        "critical": sum(1 for f in all_findings if f.severity == "critical"),
+        "high": sum(1 for f in all_findings if f.severity == "high"),
+        "medium": sum(1 for f in all_findings if f.severity == "medium"),
+        "low": sum(1 for f in all_findings if f.severity == "low"),
+        "blocked_syscalls": sum(1 for e in sandbox_events if e.blocked),
+        "canary_hits": sum(1 for e in sandbox_events if e.event_type in {"CANARY_ACCESS", "CANARY_EXFIL"}),
+        "malicious_deps": sum(1 for d in dependencies if d.risk == "malicious"),
+    }
+
+    report = ScanReport(
+        scan_id=scan_id,
+        repo_name=repo_name,
+        repo_url=canonical_url,
+        branch=branch,
+        is_demo=is_demo,
+        scanned_at=datetime.now(timezone.utc).isoformat(),
+        duration_ms=duration_ms,
+        files_scanned=len(files),
+        score=score,
+        findings=all_findings,
+        dependencies=dependencies,
+        sandbox_events=sandbox_events,
+        sandbox_executed_files=executed_files,
+        mermaid_code=mermaid_code,
+        files=file_summaries,
+        import_edges=import_edges,
+        stats=stats,
+    )
+
+    SCAN_CACHE[repo_name.lower()] = report
+    SCAN_CACHE[scan_id] = report
+    await _emit(progress_cb, "complete", 100, "Audit complete.")
+    return report
