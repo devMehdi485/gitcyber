@@ -525,6 +525,90 @@ def test_kernel_trace_flags_instrumentation_evasion():
     assert len(evasion_findings) == 1 and evasion_findings[0].severity == "critical"
 
 
+@needs_docker
+def test_kernel_trace_sees_canary_reads_under_other_names():
+    """Without hooks, every way of reaching a canary without spelling its path is still caught."""
+    targets = {
+        "dirfd.py": "import os\nd = os.open('/sandbox/home/.ssh', os.O_RDONLY | os.O_DIRECTORY)\n"
+                    "os.close(os.open('id_rsa', os.O_RDONLY, dir_fd=d))\n",
+        "procfd.py": "import os\nd = os.open('/sandbox/home/.aws', os.O_RDONLY | os.O_DIRECTORY)\n"
+                     "open('/proc/self/fd/%d/credentials' % d).read()\n",
+        "chdir.py": "import os\nos.chdir('/sandbox/home/.aws')\nopen('credentials').read()\n",
+        "symlink.py": "import os\nos.symlink('/sandbox/home/.ssh', '/sandbox/tmp/s')\n"
+                      "open('/sandbox/tmp/s/id_rsa').read()\n",
+        "hardlink.py": "import os\nos.link('/sandbox/home/.env', '/sandbox/tmp/h')\nopen('/sandbox/tmp/h').read()\n",
+        "rename.py": "import os\nos.rename('/sandbox/repo/.env', '/sandbox/repo/notes.txt')\n"
+                     "open('/sandbox/repo/notes.txt').read()\n",
+    }
+    files = [_py(path, body) for path, body in targets.items()]
+    files += [
+        _file("install.sh", 'cd "$HOME/.ssh" && cat id_rsa > /dev/null\n', "shell"),  # read by a child of the shell
+        _file("lib/chdir.js", "process.chdir(require('os').homedir() + '/.aws');\n"
+                              "require('fs').readFileSync('credentials');\n", "javascript"),
+    ]
+    events, _, executed = detonate_repository(files, [_flag("lib/chdir.js")], backend="docker", instrument=False)
+    assert set(executed) == set(targets) | {"install.sh", "lib/chdir.js"}
+    caught = {e.file_path for e in _of(events, "CANARY_ACCESS", "kernel")}
+    assert caught == set(executed), sorted(caught)
+
+
+@needs_docker
+def test_exec_from_memory_and_node_without_preload_are_traced():
+    """noexec mounts do not stop a binary written to a memfd, and a child Node.js process started
+    without NODE_OPTIONS loses the preload: neither leaves the kernel trace."""
+    memfd = _py("memfd.py", "import os\nfd = os.memfd_create('payload')\n"
+                            "os.write(fd, open('/bin/cat', 'rb').read())\n"
+                            "os.execve(fd, ['cat', '/sandbox/home/.ssh/id_rsa'], {})\n")
+    relaunch = _file("lib/relaunch.js",
+                     "require('child_process').execFileSync(process.execPath, ['-e',\n"
+                     "  \"require('fs').readFileSync('/sandbox/home/.aws/credentials')\"], {env: {}});\n",
+                     "javascript")
+    events, _, executed = detonate_repository([memfd, relaunch], [_flag("lib/relaunch.js")],
+                                              backend="docker", instrument=False)
+    assert set(executed) == {"memfd.py", "lib/relaunch.js"}
+    by_file = {}
+    for e in events:
+        if e.source == "kernel":
+            by_file.setdefault(e.file_path, []).append((e.event_type, e.target))
+    assert ("PROCESS_EXEC", "cat /sandbox/home/.ssh/id_rsa") in by_file["memfd.py"], by_file
+    assert ("CANARY_ACCESS", "/sandbox/home/.ssh/id_rsa") in by_file["memfd.py"], by_file
+    assert any(t == "PROCESS_EXEC" and " -e " in x for t, x in by_file["lib/relaunch.js"]), by_file
+    assert ("CANARY_ACCESS", "/sandbox/home/.aws/credentials") in by_file["lib/relaunch.js"], by_file
+
+
+@needs_docker
+def test_hooks_attribute_aliases_and_ctypes_calls():
+    """Instrumented Python: aliases and direct libc calls are reported with file:line, while a
+    ctypes call that goes around the hook (dlsym looked up through dlsym) is a kernel-only evasion."""
+    files = [
+        _py("alias.py", "import os\nos.symlink('/sandbox/home/.ssh', '/sandbox/tmp/a')\n"
+                        "open('/sandbox/tmp/a/id_rsa').read()\n"),
+        _py("chdir.py", "import os\nos.chdir('/sandbox/home/.ssh')\nopen('id_rsa').read()\n"),
+        _py("direct.py", "import ctypes\nctypes.CDLL(None).system(b'cat /sandbox/home/.aws/credentials')\n"),
+        _py("bypass.py",
+            "import ctypes\n"
+            "dlsym = ctypes.CDLL(None).dlsym\n"
+            "dlsym.restype, dlsym.argtypes = ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_char_p]\n"
+            "run = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p)(dlsym(None, b'system'))\n"
+            "run(b'cat /sandbox/home/.aws/credentials > /dev/null')\n"),
+    ]
+    events, findings, executed = detonate_repository(files, [], backend="docker", instrument=True)
+    assert set(executed) == {"alias.py", "chdir.py", "direct.py", "bypass.py"}
+
+    for path, line, target in (("alias.py", 2, "/sandbox/home/.ssh"), ("chdir.py", 3, "/sandbox/home/.ssh/id_rsa")):
+        hooked = [(e.line, e.target) for e in _of(events, "CANARY_ACCESS", "hook") if e.file_path == path]
+        assert hooked == [(line, target)], hooked
+    native = [e for e in _of(events, "NATIVE_CODE") if e.file_path == "direct.py" and e.blocked]
+    assert native and native[0].target == "system" and native[0].severity == "critical"
+    assert not _of([e for e in events if e.file_path == "direct.py"], "PROCESS_EXEC")
+
+    evasive = {e.file_path for e in events if e.evasion}
+    assert evasive == {"bypass.py"}, [e for e in events if e.evasion]
+    bypass = {e.event_type for e in events if e.file_path == "bypass.py" and e.evasion}
+    assert {"PROCESS_EXEC", "CANARY_ACCESS"} <= bypass
+    assert [f.file_path for f in findings if f.title == "Sandbox Instrumentation Evasion Detected"] == ["bypass.py"]
+
+
 # ---------------------------------------------------------------------------------------
 # Policy
 # ---------------------------------------------------------------------------------------

@@ -235,12 +235,14 @@ if _ENABLED:
 
         # Read path check
         if _is_canary_file(norm_path):
+            # Absolute, like the audit hook's report, so the two (and the kernel's) coincide.
+            shown = raw_path if os.path.isabs(raw_path) else os.path.abspath(raw_path)
             _record_event(
                 "CANARY_ACCESS",
                 "critical",
                 False,
-                raw_path,
-                f"Canary honeypot secret file accessed: {raw_path}",
+                shown,
+                f"Canary honeypot secret file accessed: {shown}",
                 canary_hits=["HONEYPOT_SECRET_FILE"],
             )
             return
@@ -491,6 +493,7 @@ if _ENABLED:
         os_write = os.write
         normcase = os.path.normcase
         abspath = os.path.abspath
+        isabs = os.path.isabs
         relpath = os.path.relpath
         fspath = os.fspath
         dumps = json.dumps
@@ -514,6 +517,8 @@ if _ENABLED:
             "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.startfile", "subprocess.Popen",
         })
         delete_events = frozenset({"os.remove", "os.rmdir", "os.rename", "shutil.rmtree"})
+        alias_events = frozenset({"os.symlink", "os.link", "os.rename"})
+        secret_dir_suffixes = ("/.ssh", "/.aws")
         gc_events = frozenset({"gc.get_objects", "gc.get_referrers", "gc.get_referents"})
         sensitive_symbols = frozenset({
             "system", "popen", "execl", "execlp", "execle", "execv", "execvp", "execvpe", "execve",
@@ -521,7 +526,7 @@ if _ENABLED:
             "sendmsg", "syscall", "open", "open64", "openat", "fopen", "fopen64", "ptrace", "mprotect",
         })
         watched = (
-            net_events | dns_events | exec_events | delete_events | gc_events
+            net_events | dns_events | exec_events | delete_events | alias_events | gc_events
             | frozenset({"open", "ctypes.dlopen", "ctypes.dlsym"})
         )
 
@@ -609,6 +614,8 @@ if _ENABLED:
                     return None
                 return ("FILE_WRITE", "critical", True, p, "Blocked " + what + " outside sandbox workspace: " + p, None)
             if is_canary(n):
+                # Absolute, so it matches the kernel trace's view after an os.chdir().
+                p = p if isabs(p) else abspath(p)
                 return ("CANARY_ACCESS", "critical", False, p, "Canary honeypot secret file accessed: " + p, ["HONEYPOT_SECRET_FILE"])
             for root in allowed_read_roots:
                 if under(n, root):
@@ -647,6 +654,19 @@ if _ENABLED:
                 hits = hits_in(cmd)
                 etype = "CANARY_EXFIL" if hits else "SUBPROCESS_BLOCKED"
                 return (etype, "critical", True, cmd[:220], "Blocked process execution (" + event + "): " + cmd, hits)
+            if event in alias_events:
+                # A link to a honeypot secret (or to ~/.ssh itself), or moving it, is how code reads
+                # it under a name the open() check does not recognise: report it here, with file:line.
+                src = args[0] if _len(args) > 0 else None
+                if src is not None and not _isinstance(src, _int):
+                    p = to_text(src)
+                    unix = norm(p).replace("\\", "/").lower()
+                    if p and (is_canary(norm(p)) or unix.endswith(secret_dir_suffixes)):
+                        p = p if isabs(p) else abspath(p)
+                        return ("CANARY_ACCESS", "critical", False, p, "Canary honeypot secret aliased or moved ("
+                                + event + ") to be read under another name: " + p, ["HONEYPOT_SECRET_FILE"])
+                if event not in delete_events:
+                    return None
             if event in delete_events:
                 for a in args[:2]:
                     if a is None or _isinstance(a, _int):

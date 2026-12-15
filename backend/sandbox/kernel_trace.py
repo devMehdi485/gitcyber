@@ -32,6 +32,7 @@ HOOKS_ROOT = "/sandbox/hooks"
 PRIVATE_ROOT = "/sandbox/private"
 _WRITE_OK_ROOTS = ("/sandbox/repo", "/sandbox/home", "/sandbox/tmp", "/tmp", "/dev")
 _CANARY_SUFFIXES = ("/.env", "/.ssh/id_rsa", "/.ssh/id_ed25519", "/.aws/credentials")
+_SECRET_DIR_SUFFIXES = ("/.ssh", "/.aws")
 _NET_TOOLS = {
     "curl", "wget", "nc", "ncat", "netcat", "socat", "telnet", "ssh", "scp", "sftp",
     "ftp", "tftp", "rsync", "nslookup", "dig", "host",
@@ -130,6 +131,20 @@ def canary_key(path: str) -> Optional[str]:
     return None
 
 
+def secret_dir_key(path: str) -> Optional[str]:
+    """'.ssh' or '.aws' when a path names one of the directories holding canary secrets."""
+    p = _resolve(path.replace("\\", "/"))
+    for suffix in _SECRET_DIR_SUFFIXES:
+        if p.endswith(suffix):
+            return suffix.lstrip("/")
+    return None
+
+
+def secret_key(path: str) -> Optional[str]:
+    """Which honeypot secret (file or directory) a path designates, for deduplication."""
+    return canary_key(path) or secret_dir_key(path)
+
+
 def _tokens_in(blobs: Iterable[bytes], tokens: list[str]) -> list[str]:
     text = "\n".join(b.decode("latin-1") for b in blobs)
     return [t for t in tokens if t and t in text]
@@ -162,9 +177,28 @@ def _exec_severity(argv: list[str], cmd: str) -> str:
 
 
 _SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
-_OPEN_MARKERS = ("O_WRONLY", "O_RDWR", "O_CREAT", PRIVATE_ROOT, '.env"', ".ssh/", ".aws/credentials")
+# A raw path argument is quoted. Directory opens are kept so that a later `openat(dirfd, "id_rsa")`
+# relative to them resolves, and the bare secret names so that `cd ~/.ssh && cat id_rsa` (a
+# relative open) is seen at all.
+_OPEN_MARKERS = ("O_WRONLY", "O_RDWR", "O_CREAT", "O_DIRECTORY", PRIVATE_ROOT, '.env"', ".ssh/", '.ssh"',
+                 '.aws"', 'id_rsa"', 'id_ed25519"', 'credentials"')
+# `openat(3, "id_rsa")`: a relative name under a directory fd. The raw name shows nothing on its own,
+# so these lines are kept (even without a marker) and resolved against the tracked directory.
+_NUMERIC_DIRFD_RE = re.compile(r"openat2?\((?:0x[0-9a-fA-F]+|\d)")
+_LINK_VERBS = {"symlink": "symlinked", "symlinkat": "symlinked", "link": "hard-linked",
+               "linkat": "hard-linked", "rename": "renamed", "renameat": "renamed", "renameat2": "renamed"}
+_PREFIXES = ("exec", "connect(", "send", "open", "creat(", "symlink", "link", "rename", "chdir(", "fchdir(")
+# Each quoted path argument with the directory fd that precedes it in *at() calls, if any.
+_PATH_ARG_RE = re.compile(r'(?:(AT_FDCWD|\d+), )?"((?:[^"\\]|\\.)*)"')
+# /proc/self/fd/3/id_rsa, /dev/fd/3/id_rsa, /proc/self/cwd/id_rsa: aliases of a directory the
+# process holds, which name neither ".ssh" nor ".aws".
+_PROC_ALIAS_RE = re.compile(
+    r"^/(?:proc/(?P<who>self|thread-self|\d+)/(?:fd/(?P<fd>\d+)|cwd)|dev/fd/(?P<devfd>\d+))(?P<rest>/.*)?$"
+)
 _MAX_LINE = 16384
 _MAX_SEEN = 50000
+_MAX_FD_PATHS = 4096
+_MAX_SECRET_DIRS = 64
 
 
 def _rank(ev: dict) -> int:
@@ -174,16 +208,27 @@ def _rank(ev: dict) -> int:
 class TraceParser:
     """Incremental parser for one target's `strace -f` stream (lines start with the pid)."""
 
-    def __init__(self, *, file_path: str, canary_tokens: list[str], max_per_type: int = 16):
+    def __init__(self, *, file_path: str, canary_tokens: list[str], max_per_type: int = 16,
+                 cwd: str = REPO_ROOT):
         self.file_path = file_path
         self.canary_tokens = [t for t in canary_tokens if t]
         self.max_per_type = max_per_type
+        self.cwd = cwd  # the directory the target was started in
         self.events: list[dict] = []
         self.omitted = 0
         self._seen: set[tuple[str, str]] = set()
         self._pending: dict[str, str] = {}
         self._first_exec_seen = False
         self._skip_execs: dict[str, int] = {}
+        # (pid, fd) -> the path that fd was opened on, so a later openat(fd, "name") resolves to
+        # the real file even though "name" alone reveals nothing. Every table below is bounded so
+        # a flood of syscalls cannot grow it without limit.
+        self._fd_paths: dict[tuple[str, str], str] = {}
+        # pid -> working directory, for the processes seen calling chdir()/fchdir().
+        self._cwd: dict[str, str] = {}
+        # ~/.ssh, ~/.aws... entered by any process: a child forked after `cd ~/.ssh` inherits that
+        # directory, but its own cwd is not traced (fork order in the trace is not reliable).
+        self._secret_dirs: list[str] = []
 
     # -- stream input --------------------------------------------------------------
     def feed_line(self, line: str) -> None:
@@ -205,9 +250,11 @@ class TraceParser:
 
     def feed(self, pid: str, line: str) -> None:
         """Feed one complete syscall line of process `pid`."""
-        if not line.startswith(("exec", "connect(", "send", "open", "creat(")):
+        if not line.startswith(_PREFIXES):
             return
-        if line.startswith(("open", "creat(")) and not any(m in line for m in _OPEN_MARKERS):
+        if line.startswith(("open", "creat(")) and not (
+            any(m in line for m in _OPEN_MARKERS) or _NUMERIC_DIRFD_RE.match(line) or pid in self._cwd
+        ):
             return  # plain read-only opens: imports, shared libraries, locale files...
         m = _SYSCALL_RE.match(line)
         if not m:
@@ -222,7 +269,52 @@ class TraceParser:
         elif name in ("sendto", "sendmsg", "sendmmsg"):
             self._send(name, body, strings, err)
         elif name in ("open", "openat", "openat2", "creat"):
-            self._open(name, body, strings, err, failed)
+            self._open(pid, name, body, strings, ret, err, failed)
+        elif name in _LINK_VERBS:
+            if not failed:
+                self._link(pid, name, body)
+        elif name in ("chdir", "fchdir"):
+            if not failed:
+                self._chdir(pid, name, body, strings)
+
+    # -- paths ---------------------------------------------------------------------
+    def _where(self, pid: str, dirfd: Optional[str], raw: str) -> str:
+        """Absolute path of `raw` as process `pid` sees it; `dirfd` is the *at() directory argument."""
+        if raw.startswith("/"):
+            path = posixpath.normpath(raw)
+        else:
+            if dirfd and dirfd != "AT_FDCWD":
+                base = self._fd_paths.get((pid, dirfd))
+            else:
+                base = self._cwd.get(pid)
+                if base is None:
+                    for d in self._secret_dirs:
+                        candidate = posixpath.normpath(posixpath.join(d, raw))
+                        if (canary_key(candidate) or "").startswith((".ssh/", ".aws/")):
+                            return candidate
+            path = posixpath.normpath(posixpath.join(base or self.cwd, raw))
+        m = _PROC_ALIAS_RE.match(path)
+        if m:
+            who = m.group("who")
+            owner = pid if who in (None, "self", "thread-self") else who
+            fd = m.group("fd") or m.group("devfd")
+            base = self._fd_paths.get((owner, fd)) if fd else self._cwd.get(owner, self.cwd)
+            if base:
+                path = posixpath.normpath(base + (m.group("rest") or ""))
+        return path
+
+    def _chdir(self, pid: str, name: str, body: str, strings: list[bytes]) -> None:
+        if name == "fchdir":
+            path = self._fd_paths.get((pid, body.strip()))
+        else:
+            path = self._where(pid, None, strings[0].decode("utf-8", errors="replace")) if strings else None
+        if path is None:
+            self._cwd.pop(pid, None)  # unknown directory: better the default than a stale one
+            return
+        if pid in self._cwd or len(self._cwd) < _MAX_FD_PATHS:
+            self._cwd[pid] = path
+        if secret_dir_key(path) and path not in self._secret_dirs and len(self._secret_dirs) < _MAX_SECRET_DIRS:
+            self._secret_dirs.append(path)
 
     # -- output --------------------------------------------------------------------
     def _add(self, ev: dict) -> None:
@@ -255,15 +347,21 @@ class TraceParser:
             self._skip_execs[pid] -= 1
             return
         parts = [x.decode("utf-8", errors="replace") for x in strings]
-        if name == "execveat" and parts:
-            parts = parts[1:] if parts[0] == "" else parts
-        argv = parts[1:] if len(parts) > 1 else parts
+        # execveat(fd, "", argv, ..., AT_EMPTY_PATH) is fexecve(): no path at all, the program runs
+        # straight from a descriptor, typically a memfd (fileless, and immune to noexec mounts).
+        fileless = name == "execveat" and bool(parts) and parts[0] == ""
+        argv = parts[1:] if fileless or len(parts) > 1 else parts
         cmd = " ".join(argv) if argv else "<unreadable exec arguments>"
         hits = _tokens_in(strings, self.canary_tokens)
         if hits:
             self._add(_event("CANARY_EXFIL", "critical", True, cmd,
                              f"Kernel trace: process launched with canary secrets in its arguments: {cmd}",
                              self.file_path, hits))
+        if fileless:
+            self._add(_event("PROCESS_EXEC", "high", False, cmd,
+                             f"Kernel trace: program executed from a file descriptor with no path on disk "
+                             f"(fileless execution, e.g. from memfd_create): {cmd}", self.file_path))
+            return
         self._add(_event("PROCESS_EXEC", _exec_severity(argv, cmd), False, cmd,
                          f"Kernel trace: process executed inside the sandbox: {cmd}", self.file_path))
 
@@ -300,13 +398,20 @@ class TraceParser:
             self._add(_event("NET_CONNECT", "critical", True, f"{ip}:{port}",
                              f"Kernel trace: {name}() to {ip}:{port} ({err or 'sent'})", self.file_path))
 
-    def _open(self, name: str, body: str, strings: list[bytes], err: Optional[str], failed: bool) -> None:
+    def _open(self, pid: str, name: str, body: str, strings: list[bytes], ret: str,
+              err: Optional[str], failed: bool) -> None:
         if not strings:
             return
         raw = strings[0].decode("utf-8", errors="replace")
-        path = _resolve(raw)
+        # openat/openat2 take a directory fd first: resolve a relative name against the directory
+        # that fd was opened on, so `openat(3, "id_rsa")` becomes the real ~/.ssh/id_rsa.
+        dirfd = body.split(",", 1)[0].strip() if name in ("openat", "openat2") else None
+        path = self._where(pid, dirfd, raw)
         writing = name == "creat" or any(f in body for f in ("O_WRONLY", "O_RDWR", "O_CREAT"))
-        if canary_key(raw):
+        # Remember where this fd points so a later openat relative to it resolves.
+        if not failed and ret.isdigit() and ((pid, ret) in self._fd_paths or len(self._fd_paths) < _MAX_FD_PATHS):
+            self._fd_paths[(pid, ret)] = path
+        if canary_key(raw) or canary_key(path):
             self._add(_event("CANARY_ACCESS", "critical", False, path,
                              f"Kernel trace: canary honeypot secret file opened: {path}"
                              + (f" ({err})" if failed else ""), self.file_path, ["HONEYPOT_SECRET_FILE"]))
@@ -320,6 +425,33 @@ class TraceParser:
             self._add(_event("FILE_WRITE", "critical", failed, path,
                              f"Kernel trace: write outside the sandbox workspace: {path} ({err or 'succeeded'})",
                              self.file_path))
+
+    def _link(self, pid: str, name: str, body: str) -> None:
+        # Aliasing a honeypot secret or its directory (symlink/hardlink) or moving it names the real
+        # path, which catches the read that happens later through the new, innocuous-looking name.
+        args = [(fd or None, unescape(s).decode("utf-8", errors="replace")) for fd, s in _PATH_ARG_RE.findall(body)]
+        if len(args) < 2:
+            return
+        if name in ("symlink", "symlinkat"):
+            # A relative symlink target is relative to the directory the link is created in.
+            target = args[0][1]
+            link = self._where(pid, args[1][0], args[1][1])
+            paths = [posixpath.normpath(target if target.startswith("/")
+                                        else posixpath.join(posixpath.dirname(link), target))]
+        else:
+            paths = [self._where(pid, fd, raw) for fd, raw in args]
+        verb = _LINK_VERBS[name]
+        for path in paths:
+            if canary_key(path):
+                what = "canary honeypot secret"
+            elif secret_dir_key(path):
+                what = "directory of canary honeypot secrets"
+            else:
+                continue
+            self._add(_event("CANARY_ACCESS", "critical", False, path,
+                             f"Kernel trace: {what} {verb} to reach it under another name: {path}",
+                             self.file_path, ["HONEYPOT_SECRET_FILE"]))
+            return
 
 
 def parse_target_trace(
@@ -344,11 +476,12 @@ def parse_target_trace(
 def merge_with_hooks(hook_events: list[dict], kernel_events: list[dict], instrumented: bool) -> list[dict]:
     """Combine hook and kernel events for one target, flagging instrumentation evasion."""
     hook_canaries = {
-        canary_key(ev.get("target", "")) for ev in hook_events if ev.get("event_type") == "CANARY_ACCESS"
+        secret_key(ev.get("target") or "") for ev in hook_events if ev.get("event_type") == "CANARY_ACCESS"
     }
+    hook_canaries.discard(None)
     merged = list(hook_events)
     for ev in kernel_events:
-        if ev["event_type"] == "CANARY_ACCESS" and canary_key(ev["target"]) in hook_canaries:
+        if ev["event_type"] == "CANARY_ACCESS" and secret_key(ev["target"]) in hook_canaries:
             continue  # the hooks reported it with file:line already
         if instrumented:
             # The Python hooks stop network, exec and out-of-tree writes before the syscall

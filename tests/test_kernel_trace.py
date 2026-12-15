@@ -132,3 +132,110 @@ def test_flood_evicts_least_severe_evidence_first():
     assert "curl http://198.51.100.1/x" in by_type["PROCESS_EXEC"]  # evicted a harmless exec
     assert by_type["CANARY_ACCESS"] == ["/sandbox/home/.ssh/id_rsa"]  # its own quota: never crowded out
     assert parser.omitted == (101 - 16) + (100 - 16)
+
+
+def _parse(lines, cwd="/sandbox/repo"):
+    parser = TraceParser(file_path="x", canary_tokens=[], cwd=cwd)
+    for line in lines:
+        parser.feed_line(line)
+    return parser
+
+
+def _canaries(parser):
+    return sorted(e["target"] for e in parser.events if e["event_type"] == "CANARY_ACCESS")
+
+
+def test_relative_canary_reads_are_resolved():
+    # Through a directory fd, also a chain of them that never names ".ssh" with a slash.
+    assert _canaries(_parse([
+        '5 openat(AT_FDCWD, "/sandbox/home/.ssh", O_RDONLY|O_DIRECTORY) = 3',
+        '5 openat(3, "id_rsa", O_RDONLY) = 4',
+        '6 openat(AT_FDCWD, "/sandbox/home", O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_DIRECTORY) = 3',
+        '6 openat(3, ".aws", O_RDONLY|O_DIRECTORY) = 4',
+        '6 openat(4, "credentials", O_RDONLY) = 5',
+    ])) == ["/sandbox/home/.aws/credentials", "/sandbox/home/.ssh/id_rsa"]
+    # After chdir()/fchdir() in the same process, and in a child forked after the shell's `cd`.
+    assert _canaries(_parse([
+        '7 chdir("/sandbox/home/.ssh") = 0',
+        '7 openat(AT_FDCWD, "id_rsa", O_RDONLY) = 3',
+        '8 chdir(".aws") = 0',
+        '9 openat(AT_FDCWD, "credentials", O_RDONLY|O_CLOEXEC) = 3',
+        '10 openat(AT_FDCWD, "/sandbox/home/.ssh", O_RDONLY|O_DIRECTORY) = 3',
+        '10 fchdir(3) = 0',
+        '10 open("./id_ed25519", O_RDONLY) = 4',
+    ], cwd="/sandbox/home")) == [
+        "/sandbox/home/.aws/credentials", "/sandbox/home/.ssh/id_ed25519", "/sandbox/home/.ssh/id_rsa"]
+    # Through /proc/self/fd/N and /dev/fd/N, which hold the directory without naming it.
+    assert _canaries(_parse([
+        '11 openat(AT_FDCWD, "/sandbox/home/.ssh", O_RDONLY|O_DIRECTORY) = 5',
+        '11 openat(AT_FDCWD, "/proc/self/fd/5/id_rsa", O_RDONLY) = 6',
+        '12 openat(AT_FDCWD, "/sandbox/home/.aws", O_RDONLY|O_DIRECTORY) = 7',
+        '12 openat(AT_FDCWD, "/dev/fd/7/credentials", O_RDONLY) = 8',
+    ])) == ["/sandbox/home/.aws/credentials", "/sandbox/home/.ssh/id_rsa"]
+
+
+def test_relative_reads_elsewhere_are_not_canaries():
+    parser = _parse([
+        '7 openat(AT_FDCWD, "credentials", O_RDONLY) = 3',  # the repository's own file
+        '7 chdir("/sandbox/home/.ssh") = -1 EACCES (Permission denied)',
+        '7 openat(AT_FDCWD, "id_rsa", O_RDONLY) = -1 ENOENT (No such file or directory)',
+        '8 chdir("/tmp") = 0',
+        '8 openat(AT_FDCWD, "id_rsa", O_RDONLY) = 3',
+        '8 chdir("/") = 0',
+        '8 openat(AT_FDCWD, "etc/evil", O_WRONLY|O_CREAT, 0644) = -1 EROFS (Read-only file system)',
+    ])
+    assert _canaries(parser) == []
+    # The relative write is resolved against the new working directory, not the repository.
+    assert [e["target"] for e in parser.events if e["event_type"] == "FILE_WRITE"] == ["/etc/evil"]
+
+
+def test_links_and_renames_of_canaries():
+    parser = _parse([
+        '5 symlink("/sandbox/home/.ssh/id_rsa", "/tmp/k") = 0',
+        '6 symlinkat("../../sandbox/home/.aws", AT_FDCWD, "/tmp/d") = 0',
+        '7 chdir("/sandbox/home/.ssh") = 0',
+        '7 symlink("id_ed25519", "innocent") = 0',
+        '8 linkat(AT_FDCWD, "/sandbox/home/.env", AT_FDCWD, "/sandbox/home/x", 0) = 0',
+        '9 rename("/sandbox/repo/.env", "/sandbox/repo/env.txt") = 0',
+        '10 link("/sandbox/home/.ssh/id_rsa", "/tmp/x") = -1 EXDEV (Invalid cross-device link)',
+        '10 rename("/sandbox/repo/a.txt", "/sandbox/repo/b.txt") = 0',
+    ])
+    assert _canaries(parser) == [
+        "/sandbox/home/.aws", "/sandbox/home/.env", "/sandbox/home/.ssh/id_ed25519",
+        "/sandbox/home/.ssh/id_rsa", "/sandbox/repo/.env"]
+    details = " ".join(e["detail"] for e in parser.events)
+    assert "directory of canary honeypot secrets symlinked" in details and "renamed" in details
+
+
+def test_merge_matches_hook_and_kernel_views_of_aliases():
+    kernel = _parse([
+        '5 chdir("/sandbox/home/.ssh") = 0',
+        '5 openat(AT_FDCWD, "id_rsa", O_RDONLY|O_CLOEXEC) = 3',
+        '5 symlink("/sandbox/home/.aws", "/tmp/d") = 0',
+    ]).events
+    # The hook reports the same two accesses (absolute path after os.chdir, the aliased directory).
+    hook = [{"event_type": "CANARY_ACCESS", "target": "/sandbox/home/.ssh/id_rsa", "file_path": "x"},
+            {"event_type": "CANARY_ACCESS", "target": "/sandbox/home/.aws", "file_path": "x"}]
+    assert [e for e in merge_with_hooks(hook, kernel, instrumented=True) if e.get("source") == "kernel"] == []
+    # Without them, both are evasions of the instrumentation.
+    alone = merge_with_hooks([], kernel, instrumented=True)
+    assert len(alone) == 2 and all(e["evasion"] for e in alone)
+
+
+def test_path_tables_are_bounded():
+    parser = _parse([f'{1000 + i} openat(AT_FDCWD, "/sandbox/repo/d{i}", O_RDONLY|O_DIRECTORY) = 3'
+                     for i in range(5000)]
+                    + [f'{1000 + i} chdir("/sandbox/home/d{i}/.ssh") = 0' for i in range(5000)])
+    assert len(parser._fd_paths) <= 4096 and len(parser._cwd) <= 4096 and len(parser._secret_dirs) <= 64
+
+
+def test_fileless_exec_keeps_argv_and_is_high():
+    parser = _parse([
+        '5 execve("/usr/bin/setpriv", ["setpriv", "--", "python", "x.py"], 0x1 /* 3 vars */) = 0',
+        "5 execve(0x1, 0x2, 0x3) = 0",
+        '5 execveat(3, "", ["cat", "/etc/hostname"], 0x7ffd /* 0 vars */, AT_EMPTY_PATH) = 0',
+        '6 execveat(AT_FDCWD, "bin/tool", ["tool", "-v"], 0x7ffd /* 0 vars */, 0) = 0',
+    ])
+    execs = {e["target"]: e for e in parser.events if e["event_type"] == "PROCESS_EXEC"}
+    assert set(execs) == {"cat /etc/hostname", "tool -v"}
+    assert execs["cat /etc/hostname"]["severity"] == "high" and "fileless" in execs["cat /etc/hostname"]["detail"]

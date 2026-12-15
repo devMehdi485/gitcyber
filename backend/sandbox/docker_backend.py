@@ -185,7 +185,8 @@ MAX_TARGETS = 8
 PARALLEL = 4
 CGROUP = "/sys/fs/cgroup"
 MAX_HOOK_BYTES = 512 * 1024
-TRACE_SET = "execve,execveat,connect,sendto,sendmsg,sendmmsg,open,openat,openat2,creat"
+TRACE_SET = ("execve,execveat,connect,sendto,sendmsg,sendmmsg,open,openat,openat2,creat,"
+             "symlink,symlinkat,link,linkat,rename,renameat,renameat2,chdir,fchdir")
 
 
 def _inside(base, path):
@@ -456,7 +457,7 @@ def main():
         env["GITCYBER_EVENT_FD"] = str(w)
         extra = {}
         fifo = PRIV + "/t%d" % idx
-        parser = TraceParser(file_path=t["path"], canary_tokens=canary_tokens)
+        parser = TraceParser(file_path=t["path"], canary_tokens=canary_tokens, cwd=cwd)
         stats = {}
         trace_reader = None
         if trace_flags is not None:

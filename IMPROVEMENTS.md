@@ -22,7 +22,7 @@ Remplacer le monkey-patching Python sur l'hôte (`sitecustomize.py` + `subproces
 
 Construire une vraie batterie de tests de sécurité qui ne valide pas seulement des cas heureux :
 
-- **Tests adversariaux d'évasion sandbox** : *largement fait* (`os.open`, `_socket`, `_posixsubprocess.fork_exec`, neutralisation des hooks, `gc`, falsification des preuves, fork bomb, mémoire, CPU, inondation de trace, disque plein). Restent : `ctypes` appelant `libc` directement, binaire statique, Node.js contournant le préchargement.
+- ~~**Tests adversariaux d'évasion sandbox**~~ : *fait* (`os.open`, `_socket`, `_posixsubprocess.fork_exec`, neutralisation des hooks, `gc`, falsification des preuves, fork bomb, mémoire, CPU, inondation de trace, disque plein ; `ctypes` appelant `libc` directement ou via `dlsym` cherché par `dlsym`, binaire exécuté depuis la mémoire malgré `noexec`, Node.js relancé sans préchargement ; canari lu sans écrire son chemin : descripteur de répertoire, `/proc/self/fd`, `chdir`, lien symbolique ou physique, renommage). Restent : une requête DNS écrite par `write()` sur une socket connectée (non tracée), le contenu des binaires exécutés (vus comme commandes, pas analysés). Voir `STATUS.md` §3.1.
 - **Corpus indépendant de vrais vecteurs (neutralisés)** :
   - Constituer un jeu de test de vrais schémas d'attaque documentés (supply-chain PyPI/npm connus, loaders multi-fichiers, obfuscation `marshal`/`zlib`/XOR/f-strings, prompt injections multilingues et multi-étapes) et mesurer Précision / Rappel (`F1`) à chaque changement.
 - **Tests de non-régression sur dépôts sains variés** :
