@@ -55,7 +55,7 @@ def compute_score(
         if ev.evasion:
             # Going around the instrumentation is itself strong evidence of intent.
             sbx_pen += 15
-        if ev.event_type == "CANARY_EXFIL":
+        if ev.event_type == "CANARY_EXFIL" or (ev.source == "sinkhole" and ev.canary_tokens_hit):
             sbx_pen += 35
         elif ev.event_type == "CANARY_ACCESS":
             sbx_pen += 20

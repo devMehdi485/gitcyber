@@ -385,7 +385,7 @@ class TraceParser:
             qname = dns_query_name(payload)
             if qname:
                 self._add(_event("NET_DNS", "high", True, qname,
-                                 f"Kernel trace: DNS lookup for {qname} (no network: never resolved)",
+                                 f"Kernel trace: DNS lookup for {qname} inside the sandbox",
                                  self.file_path))
         hits = _tokens_in(strings, self.canary_tokens)
         if hits:
@@ -479,14 +479,19 @@ def merge_with_hooks(hook_events: list[dict], kernel_events: list[dict], instrum
         secret_key(ev.get("target") or "") for ev in hook_events if ev.get("event_type") == "CANARY_ACCESS"
     }
     hook_canaries.discard(None)
+    network = {(h.get("event_type"), h.get("target")) for h in hook_events
+               if h.get("event_type") in ("NET_DNS", "NET_CONNECT") and isinstance(h.get("target"), str)}
+    sent = {tok for h in hook_events if h.get("event_type") == "CANARY_EXFIL"
+            for tok in h.get("canary_tokens_hit", []) if isinstance(tok, str)}
     merged = list(hook_events)
     for ev in kernel_events:
         if ev["event_type"] == "CANARY_ACCESS" and secret_key(ev["target"]) in hook_canaries:
             continue  # the hooks reported it with file:line already
-        if instrumented:
-            # The Python hooks stop network, exec and out-of-tree writes before the syscall
-            # and report every canary read. Seeing any of them in the kernel trace means the
-            # code went around the instrumentation.
+        reported = (ev["event_type"], ev["target"]) in network
+        if ev["event_type"] == "CANARY_EXFIL":
+            reported = bool(sent) and set(ev["canary_tokens_hit"]).issubset(sent)
+        if instrumented and not reported:
+            # A redirected connection is expected only if the hooks saw that destination.
             ev = dict(ev)
             ev["evasion"] = True
             ev["detail"] = (ev["detail"] + " — not reported by the Python instrumentation: it was bypassed.")[:500]

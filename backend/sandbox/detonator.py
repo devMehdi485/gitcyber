@@ -193,10 +193,10 @@ def _build_stripped_env(
 
 
 def _dedupe_events(raw_events: list[SandboxEvent]) -> list[SandboxEvent]:
-    seen: set[tuple[str, Optional[str], Optional[int], str]] = set()
+    seen = set()
     unique: list[SandboxEvent] = []
     for ev in raw_events:
-        key = (ev.event_type, ev.file_path, ev.line, ev.target)
+        key = (ev.event_type, ev.file_path, ev.line, ev.target, ev.source, ev.excerpt, tuple(ev.canary_tokens_hit))
         if key not in seen:
             seen.add(key)
             unique.append(ev)
@@ -232,7 +232,12 @@ def _correlate_findings(events: list[SandboxEvent]) -> list[Finding]:
             and ev.file_path in canary_files
             and ev.severity in {"critical", "high"}
         )
-        if ev.event_type == "CANARY_EXFIL" or is_exfil_chain:
+        if ev.source == "sinkhole" and ev.canary_tokens_hit:
+            findings.append(_finding(
+                f"confirmed-{idx}", ev, "critical", "Exfiltration de secret confirmée",
+                f"{ev.target} — {ev.excerpt}", "CWE-200", ["canary-exfil", "sinkhole", *ev.canary_tokens_hit],
+            ))
+        elif ev.event_type == "CANARY_EXFIL" or is_exfil_chain:
             findings.append(_finding(
                 f"exfil-{idx}", ev, "critical", "Runtime Canary Secret Exfiltration Intercepted",
                 f"Target: {ev.target}", "CWE-200", ["canary-exfil", ev.event_type.lower(), *ev.canary_tokens_hit],
@@ -468,13 +473,34 @@ def _hook_event_dicts(lines: list[str]) -> list[dict]:
             continue
         if not isinstance(ev, dict):
             continue
+        if ev.get("event_type") == "NET_CAPTURE":
+            continue
+        ev.pop("excerpt", None)
+        ev.pop("sni", None)
         ev["source"] = "hook"
         ev["evasion"] = False
         for key, limit in (("target", 300), ("detail", 500)):
             if isinstance(ev.get(key), str):
                 ev[key] = ev[key][:limit]
-        out.append(ev)
+        try:
+            out.append(SandboxEvent.model_validate(ev).model_dump())
+        except (ValueError, TypeError):
+            continue
     return out
+
+
+def _captures(target: dict, hooks: list[dict], kernel: list[dict]) -> list[dict]:
+    sites = {h["target"]: h for h in hooks if h.get("line") and h.get("file_path")
+             and h["event_type"] in ("NET_CONNECT", "CANARY_EXFIL", "NET_DNS")}
+    dns = {e["target"] for e in kernel if e["event_type"] == "NET_DNS"}
+    events = []
+    for row in target.get("captures", []):
+        if row["event_type"] == "NET_DNS" and row["target"] in dns and not row["canary_tokens_hit"]:
+            continue
+        site = sites.get(row["target"], {})
+        events.append(dict(row, source="sinkhole", file_path=site.get("file_path", target["path"]),
+                           line=site.get("line")))
+    return events
 
 
 def _to_events(dicts: list[dict]) -> list[SandboxEvent]:
@@ -563,6 +589,7 @@ def detonate_repository(
             flooded.append((t["path"], int(t["kernel_omitted"])))
         instrumented = instrument and t["kind"] == "python" and trace_on
         raw.extend(merge_with_hooks(hook_events, kernel_events, instrumented))
+        raw.extend(_captures(t, hook_events, kernel_events))
         if t.get("timed_out"):
             raw.append(_timeout_event(t["path"], t["label"], timeout_per_file))
         raw.extend(_resource_events(t))
@@ -586,6 +613,12 @@ def detonate_repository(
             code_snippet=None,
             cwe="CWE-693",
             indicators=["trace-flood", "kernel-trace"],
+        ))
+    omitted = sum(t.get("capture_omitted", 0) for t in result.get("targets", []))
+    if result.get("capture_error") or omitted:
+        findings.append(_sandbox_notice(
+            "capture", "Network Capture Incomplete",
+            f"Decoy stopped or exceeded its per-target quota ({omitted} skipped).", "medium",
         ))
     if not trace_on:
         findings.append(

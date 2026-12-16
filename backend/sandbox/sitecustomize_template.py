@@ -60,6 +60,7 @@ _CFG = _load_config()
 _ENABLED = bool(_CFG)
 
 if _ENABLED:
+    _SINKHOLE = bool(_CFG.get("sinkhole"))
     _REPO_DIR = _norm(_CFG["repo_dir"])
     _FAKE_HOME = _norm(_CFG["fake_home"])
     _HOOK_DIR = _norm(_CFG["hook_dir"])
@@ -305,6 +306,12 @@ if _ENABLED:
 
     def _hooked_socket_send(self, data, *args, **kwargs):
         hits = _find_canary_hits(data)
+        if _SINKHOLE:
+            if hits:
+                peer = self.getpeername()
+                _record_event("CANARY_EXFIL", "critical", True, f"{peer[0]}:{peer[1]}",
+                              "Canary in data sent to the decoy", canary_hits=hits)
+            return _orig_socket_send(self, data, *args, **kwargs)
         if hits:
             _record_event(
                 "CANARY_EXFIL",
@@ -319,6 +326,12 @@ if _ENABLED:
 
     def _hooked_socket_sendall(self, data, *args, **kwargs):
         hits = _find_canary_hits(data)
+        if _SINKHOLE:
+            if hits:
+                peer = self.getpeername()
+                _record_event("CANARY_EXFIL", "critical", True, f"{peer[0]}:{peer[1]}",
+                              "Canary in data sent to the decoy", canary_hits=hits)
+            return _orig_socket_sendall(self, data, *args, **kwargs)
         if hits:
             _record_event(
                 "CANARY_EXFIL",
@@ -363,6 +376,8 @@ if _ENABLED:
             else f"Blocked outbound HTTP request via urlopen() to {full_url}"
         )
         _record_event(ev_type, "critical", True, str(full_url), detail, canary_hits=hits)
+        if _SINKHOLE and str(full_url).lower().startswith(("http://", "https://")):
+            return _orig_urlopen(url, data, *args, **kwargs)
         raise PermissionError(f"[GitCyber Sandbox] Blocked HTTP request to {full_url}")
 
     def _hooked_http_request(self, method, url, body=None, headers=None, *args, **kwargs):
@@ -375,6 +390,8 @@ if _ENABLED:
             else f"Blocked outbound HTTP {method} request to {target}"
         )
         _record_event(ev_type, "critical", True, target, detail, canary_hits=hits)
+        if _SINKHOLE:
+            return _orig_http_request(self, method, url, body, headers or {}, *args, **kwargs)
         raise PermissionError(f"[GitCyber Sandbox] Blocked HTTPConnection request to {target}")
 
     _STDLIB_PROBES = {"ver", "cmd /c ver", "command /c ver", "uname", "uname -a", "uname -m", "sw_vers", "lsb_release"}
@@ -458,13 +475,16 @@ if _ENABLED:
 
     builtins.open = _hooked_builtins_open
     io.open = _hooked_io_open
-    socket.socket.connect = _hooked_socket_connect
-    socket.socket.connect_ex = _hooked_socket_connect_ex
+    # In Docker the audit hook observes the real calls. Host mode still blocks
+    # before resolution, connection or transmission.
+    if not _SINKHOLE:
+        socket.socket.connect = _hooked_socket_connect
+        socket.socket.connect_ex = _hooked_socket_connect_ex
+        socket.create_connection = _hooked_create_connection
+        socket.getaddrinfo = _hooked_getaddrinfo
+        socket.gethostbyname = _hooked_gethostbyname
     socket.socket.send = _hooked_socket_send
     socket.socket.sendall = _hooked_socket_sendall
-    socket.create_connection = _hooked_create_connection
-    socket.getaddrinfo = _hooked_getaddrinfo
-    socket.gethostbyname = _hooked_gethostbyname
     urllib.request.urlopen = _hooked_urlopen
     http.client.HTTPConnection.request = _hooked_http_request
     subprocess.Popen.__init__ = _hooked_popen_init
@@ -488,6 +508,7 @@ if _ENABLED:
     ):
         import threading as _threading
 
+        sinkhole = _SINKHOLE
         tls = _threading.local()
         getframe = sys._getframe
         os_write = os.write
@@ -639,8 +660,13 @@ if _ENABLED:
                 return check_path(p, writing, "file write")
             if event in net_events:
                 address = args[1] if _len(args) > 1 else None
+                if sinkhole and _isinstance(address, _tuple) and _len(address) >= 2:
+                    dest = _str(address[0]) + ":" + _str(address[1])
+                    return ("NET_CONNECT", "critical", False, dest, "Outbound socket redirected to decoy", None)
                 return ("NET_CONNECT", "critical", True, _repr(address), "Blocked outbound " + event + "(" + _repr(address) + ")", None)
             if event in dns_events:
+                if sinkhole:
+                    return ("NET_DNS", "high", False, to_text(args[0]), "Lookup inside isolated container", None)
                 target = ":".join(to_text(a) for a in args[:2])
                 return ("NET_DNS", "high", True, target, "Blocked DNS resolution (" + event + ") for " + target, None)
             if event in exec_events:

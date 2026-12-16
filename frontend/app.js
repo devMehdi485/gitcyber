@@ -364,7 +364,9 @@ function renderSandboxTab(report) {
         ? '<span class="px-2 py-0.5 rounded bg-red-500/20 text-red-300 border border-red-500/40 text-[10px] font-bold">BLOCKED</span>'
         : '<span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] font-bold">OBSERVED</span>';
 
-      const origin = ev.source === "kernel"
+      const origin = ev.source === "sinkhole"
+        ? '<span class="px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 text-[10px] font-bold">SINKHOLE</span>'
+        : ev.source === "kernel"
         ? '<span class="px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/40 text-[10px] font-bold" title="Observed by the syscall trace, outside the detonated process">KERNEL</span>'
         : "";
       const evasion = ev.evasion
@@ -390,6 +392,7 @@ function renderSandboxTab(report) {
             <span class="text-slate-400">Target: <span class="text-red-300">${escapeHtml(ev.target)}</span></span>
           </div>
           <p class="text-slate-300 font-sans text-xs">${escapeHtml(ev.detail)}</p>
+          ${ev.source === "sinkhole" && ev.excerpt ? `<pre class="mt-2 p-2 bg-black/40 whitespace-pre-wrap break-all">${escapeHtml(ev.excerpt)}</pre>` : ""}
           ${tokens}
           ${stack}
         </div>

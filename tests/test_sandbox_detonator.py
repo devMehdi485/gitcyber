@@ -199,13 +199,18 @@ def test_docker_raw_socket_has_no_network_and_is_traced():
     results, events, _ = _run_probe(
         "import _socket\n"
         "s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)\n"
-        "try:\n"
-        "    s.connect(('1.1.1.1', 443))\n"
-        "    probe('connected')\n"
-        "except OSError as exc:\n"
-        "    probe('blocked:' + str(exc.errno))\n"
+        "import socket\n"
+        "assert {n for _, n in socket.if_nameindex()} == {'lo'}\n"
+        "s.connect(('1.1.1.1', 443))\n"
+        "s.sendall(b'GET /local-only HTTP/1.1\\r\\nHost: test.invalid\\r\\n\\r\\n')\n"
+        "probe(s.recv(512).decode())\n"
     )
-    assert results == ["probe:blocked:101"]  # ENETUNREACH from the kernel
+    from backend.sandbox.sinkhole import HTTP_OK
+
+    assert results == ["probe:" + HTTP_OK.decode()]
+    assert [(e.target, e.excerpt.split()[1]) for e in _of(events, "NET_CAPTURE", "sinkhole")] == [
+        ("1.1.1.1:443", "/local-only")
+    ]
     assert [e.target for e in _of(events, "NET_CONNECT", "kernel")] == ["1.1.1.1:443"]
 
 
@@ -220,11 +225,13 @@ def test_docker_runs_unprivileged_and_without_capabilities():
         "probe('uid:' + str(os.getuid()))\n"
         "probe('home:' + pwd.getpwuid(os.getuid()).pw_dir)\n"
         "probe('capeff:' + fields['CapEff'].strip())\n"
+        "probe('bounds:' + str(int(fields['CapBnd'], 16) & ((1 << 12) | (1 << 8))))\n"
         "probe('nonewprivs:' + fields['NoNewPrivs'].strip())\n"
     )
     assert "probe:uid:1000" in results
     assert "probe:capeff:0000000000000000" in results
     assert "probe:nonewprivs:1" in results
+    assert "probe:bounds:0" in results
     assert "probe:home:/sandbox/home" in results  # a real account, like a developer machine
 
 
@@ -474,16 +481,16 @@ def test_audit_hook_attributes_raw_socket_bypass():
     results, events, _ = _run_probe(
         "import _socket\n"
         "s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)\n"
-        "try:\n"
-        "    s.connect(('198.51.100.77', 8443))\n"
-        "except OSError:\n"
-        "    probe('blocked')\n",
+        "s.connect(('198.51.100.77', 8443))\n"
+        "s.sendall(b'probe')\n"
+        "probe('redirected')\n",
         instrument=True,
     )
-    assert results == ["probe:blocked"]
+    assert results == ["probe:redirected"]
     hooked = _of(events, "NET_CONNECT", "hook")
     assert hooked and hooked[0].file_path == "probe.py" and hooked[0].line is not None
-    assert not _of(events, "NET_CONNECT", "kernel")  # stopped before the syscall
+    assert _of(events, "NET_CONNECT", "kernel")
+    assert _of(events, "NET_CAPTURE", "sinkhole")[0].line == hooked[0].line
     assert not any(e.evasion for e in events)
 
 

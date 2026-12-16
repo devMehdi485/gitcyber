@@ -5,7 +5,7 @@ One throw-away container per scan, locked down at the kernel level:
 * ``--network none`` + ``--dns 127.0.0.1``  no route out; DNS queries are still emitted
                                              on loopback so the trace records the names
 * ``--read-only`` + noexec tmpfs            immutable image, RAM-only scratch space
-* ``--cap-drop ALL`` + 3 capabilities       SETUID/SETGID/KILL, used only by the
+* After loopback setup, 3 capabilities       SETUID/SETGID/KILL, used only by the
                                              orchestrator to drop privileges and clean up
 * ``no-new-privileges``, memory/CPU/PID caps, no bind mounts, no host environment
 
@@ -40,15 +40,18 @@ import time
 from pathlib import Path
 from typing import Optional
 
-# The trace parser runs inside the container, next to strace, on the full stream.
-_KERNEL_TRACE_SOURCE = (Path(__file__).with_name("kernel_trace.py")).read_text(encoding="utf-8")
+from backend.sandbox.sinkhole import PORT
+
+# Both helpers run inside the isolated container.
+_KERNEL_TRACE_SOURCE = Path(__file__).with_name("kernel_trace.py").read_text(encoding="utf-8")
+_SINKHOLE_SOURCE = Path(__file__).with_name("sinkhole.py").read_text(encoding="utf-8")
 
 SANDBOX_BASE_IMAGE = (
     "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
 )
 SANDBOX_DOCKERFILE = f"""FROM {SANDBOX_BASE_IMAGE}
 RUN apt-get update \\
- && apt-get install -y --no-install-recommends strace nodejs make curl netcat-openbsd \\
+ && apt-get install -y --no-install-recommends strace nodejs make curl netcat-openbsd iproute2 nftables tini \\
  && rm -rf /var/lib/apt/lists/* \\
  && (python -m compileall -q -j 0 /usr/local/lib/python3.12 >/dev/null || true) \\
  && for i in 0 1 2 3 4 5 6 7; do \\
@@ -172,7 +175,7 @@ def prewarm() -> None:
 # the bundle as the global BUNDLE, and never imports or executes repository code itself.
 # --------------------------------------------------------------------------------------
 BOOTSTRAP_SOURCE = r'''
-import json, os, shutil, signal, subprocess, sys, threading, time
+import json, os, shutil, signal, socket, subprocess, sys, threading, time
 
 ROOT = "/sandbox"
 REPO = ROOT + "/repo"
@@ -378,8 +381,43 @@ def _core_command(t):
     return None, None
 
 
+def _start_sinkhole(source, tokens):
+    # A private socketpair carries readiness and results. Neither end is passed to
+    # strace or to a target. The decoy has no writable log or shared event pipe.
+    parent, child = socket.socketpair()
+    parent.settimeout(5)
+    with child:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", source, str(child.fileno())],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, pass_fds=(child.fileno(),),
+            user=65534, group=65534, extra_groups=[],
+        )
+    with proc.stdin:
+        proc.stdin.write(json.dumps(dict(slots=MAX_TARGETS, tokens=tokens,
+                                         ipv6=os.getenv("DECOY_V6") == "1")).encode())
+    if parent.recv(1) != b"1":
+        raise RuntimeError("sinkhole failed to start")
+    return parent, proc
+
+
+def _collect_sinkhole(channel, proc):
+    with channel:
+        channel.sendall(b"0")
+        with channel.makefile("rb") as stream:
+            rows = json.loads(stream.read(4 * 1024 * 1024))
+    if proc.wait(timeout=2) != 0:
+        raise RuntimeError("sinkhole failed")
+    return rows
+
+
 def main():
     b = BUNDLE
+    # Refuse to load any repository data if the temporary setup rights remain.
+    with open("/proc/self/status") as status:
+        for line in status:
+            if line.startswith(("CapEff:", "CapPrm:", "CapBnd:")) and int(line.split()[1], 16) & ((1 << 12) | (1 << 8)):
+                raise RuntimeError("network setup capabilities still present")
+    channel, service = _start_sinkhole(b.pop("sinkhole_src"), b["canary_tokens"])
     nonce = b.pop("nonce")
     timeout = float(b.get("timeout_per_file", 4.0))
     instrument = bool(b.get("instrument", True))
@@ -398,6 +436,7 @@ def main():
             "hook_dir": HOOKS,
             "temp_dir": TMP,
             "events_log": None,
+            "sinkhole": True,
             "canary_paths": b["canary_paths"],
             "canary_tokens": b["canary_tokens"],
         }, fh)
@@ -561,7 +600,16 @@ def main():
             results[i] = run_alone(i, targets[i][1])
     results = [r for r in results if r is not None]
 
-    out = json.dumps({"trace_mode": trace_mode, "schedule": schedule, "replayed": replayed,
+    capture_error = False
+    try:
+        rows = _collect_sinkhole(channel, service)
+        for r in results:
+            row = rows[r["uid"] - BASE_UID]
+            r["captures"] = row["events"]
+            r["capture_omitted"] = row["omitted"]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        capture_error = True
+    out = json.dumps({"capture_error": capture_error, "trace_mode": trace_mode, "schedule": schedule, "replayed": replayed,
                       "targets": results})
     sys.stdout.write("\n" + nonce + ":BEGIN\n" + out + "\n" + nonce + ":END\n")
     sys.stdout.flush()
@@ -578,14 +626,40 @@ _LOADER = (
 )
 
 
+def _network_setup() -> str:
+    """PID 1 does not read stdin until the setup capabilities have been discarded.
+    Run tini *after* setpriv so even the reaper cannot retain NET_ADMIN or SETPCAP.
+    """
+    rules = [
+        "add table inet decoy",
+        "add chain inet decoy guard { type filter hook output priority -110; }",
+        "add chain inet decoy divert { type nat hook output priority dstnat; }",
+    ]
+    for slot in range(MAX_DOCKER_TARGETS):
+        owner = f"meta skuid {SANDBOX_UID + slot}"
+        # Do not let a client inject datagrams directly into another slot's DNS port.
+        rules.append(f"add rule inet decoy guard {owner} udp dport != 53 drop")
+        for proto in ("meta l4proto tcp", "udp dport 53"):
+            rules.append(f"add rule inet decoy divert {owner} {proto} redirect to :{PORT + slot}")
+    return """set -eu
+ip route add local default dev lo src 127.0.0.1
+if ip -6 addr replace ::1/128 dev lo 2>/dev/null && ip -6 route add local default dev lo src ::1 2>/dev/null; then
+    export DECOY_V6=1
+fi
+nft -f - <<'RULES'
+""" + "\n".join(rules) + """
+RULES
+exec setpriv --bounding-set=-net_admin,-setpcap -- /usr/bin/tini -- "$@"
+"""
+
+
 def build_docker_command(container_name: str, image: str) -> list[str]:
     docker = _docker_bin() or "docker"
     cmd = [
         docker, "run", "--rm", "-i",
         "--name", container_name,
-        # tini as PID 1 reaps orphans: without it, killed fork-bomb children stay zombies
-        # that keep holding the PID limit and stop every later target from starting.
-        "--init",
+        "--cap-add", "NET_ADMIN",
+        "--cap-add", "SETPCAP",
         "--network", "none",
         "--dns", "127.0.0.1",
         "--read-only",
@@ -611,7 +685,7 @@ def build_docker_command(container_name: str, image: str) -> list[str]:
     if runtime:
         # e.g. "runsc" for gVisor: a user-space kernel between the container and the host.
         cmd += ["--runtime", runtime]
-    cmd += [image, "python", "-S", "-c", _LOADER]
+    cmd += [image, "/bin/sh", "-ec", _network_setup(), "setup", "python", "-I", "-S", "-c", _LOADER]
     return cmd
 
 
@@ -682,6 +756,7 @@ def run_in_docker(
         "canary_tokens": canary["tokens"],
         "canary_paths": canary_container_paths(canary),
         "kernel_trace_src": _KERNEL_TRACE_SOURCE,
+        "sinkhole_src": _SINKHOLE_SOURCE,
     }
 
     container_name = f"gitcyber-sbx-{secrets.token_hex(6)}"

@@ -23,6 +23,7 @@ SandboxEventType = Literal[
     "CANARY_ACCESS",
     "NET_DNS",
     "NET_CONNECT",
+    "NET_CAPTURE",
     "HTTP_REQUEST",
     "CANARY_EXFIL",
     "SUBPROCESS_BLOCKED",
@@ -34,7 +35,7 @@ SandboxEventType = Literal[
 ]
 # "hook": recorded by the in-process Python instrumentation (file:line attribution).
 # "kernel": observed by the syscall trace (strace) outside the detonated process.
-EventSource = Literal["hook", "kernel"]
+EventSource = Literal["hook", "kernel", "sinkhole"]
 Verdict = Literal["SAFE", "LOW RISK", "SUSPICIOUS", "CRITICAL THREAT"]
 
 
@@ -96,6 +97,8 @@ class SandboxEvent(BaseModel):
     canary_tokens_hit: list[str] = Field(default_factory=list)
     stack: list[str] = Field(default_factory=list)
     source: EventSource = "hook"
+    excerpt: Optional[str] = None
+    sni: Optional[str] = None
     # True when the kernel trace saw something the Python instrumentation should have
     # caught but did not: the detonated code bypassed or disabled the hooks.
     evasion: bool = False
