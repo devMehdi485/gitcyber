@@ -707,10 +707,17 @@ class _Analyzer:
             self.on_require(node)
             return
         if name in _CODE_EXEC or ((name in ("setTimeout", "setInterval")) and str_args[:1] and args[0] == str_args[0]):
-            body = str_args[0] if str_args else None
+            # Function(a, b, body) runs its last argument; eval, setTimeout and vm their first.
+            pick = args[-1] if name == "Function" and args else (args[0] if args else None)
+            body = pick if isinstance(pick, str) else None
             if name == "Function" and body is not None and body.strip().rstrip(";") == "return this":
                 return  # the classic globalThis polyfill
-            self.emit("critical", "Dynamic JavaScript code execution",
+            # What runs decides: an indirect reference or a suspicious text is critical; code
+            # generated from variables (template engines, polyfills) is high; a harmless literal, medium.
+            aliased = fn.type == "identifier" and self.text(fn) != name  # const run = eval; run(x)
+            sev = "critical" if obf or aliased or root == "vm" or (body is not None and _suspicious(body)) else (
+                "medium" if body is not None else "high")
+            self.emit(sev, "Dynamic JavaScript code execution",
                       f"{name}() runs code built at runtime at {self.path}:{self.line_of(node)}"
                       + (" (reached through an indirect or computed reference)." if obf else "."),
                       node, "CWE-95", ["eval"] + (["obfuscated"] if obf else []))

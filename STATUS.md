@@ -53,12 +53,12 @@ Ce document décrit **factuellement** où en est le code aujourd'hui, ce qui a �
 ## 2. Vérifications réellement exécutées à ce stade
 
 ### A. Suite `pytest` (`python -m pytest -v`)
-**Mesures du 16 décembre 2026** sous Windows, Python 3.13.1. Les 693 tests Python se répartissent comme suit.
+**Mesures du 16 décembre 2026** sous Windows, Python 3.13.1. Les 724 tests Python se répartissent comme suit.
 
 | Commande | Résultat | Durée |
 |---|---|---|
-| `python -m pytest -q` avec Docker Desktop | 692 réussis, 1 ignoré (`runsc` absent) | 296,70 s |
-| `DOCKER_HOST=tcp://127.0.0.1:1 python -m pytest -q` sans Docker | 646 réussis, 47 ignorés | 61,15 s |
+| `python -m pytest -q` avec Docker Desktop | 723 réussis, 1 ignoré (`runsc` absent) | 228,58 s |
+| `DOCKER_HOST=tcp://127.0.0.1:1 python -m pytest -q` sans Docker | 677 réussis, 47 ignorés | 55,75 s |
 
 La suite de référence comportait 639 tests, dont 41 réservés à Docker. Le premier essai double pile signalait à tort une évasion sur les sondes UDP du résolveur. La correction et sa régression ont été vérifiées. La sonde de trace vérifie une ouverture de fichier après `setpriv` car le chemin d’`execve` peut être affiché comme une adresse mémoire.
 
@@ -67,6 +67,7 @@ La suite de référence comportait 639 tests, dont 41 réservés à Docker. Le p
 | `tests/test_api.py` | 3 | `GET /api/health`, `GET /api/demos`, `POST /api/scan` sur les 4 démos, stream SSE sur 1 démo, badge SVG, HTML `/` et `/demo/trojan-base64-exfil` via `TestClient`. |
 | `tests/test_api_security.py` | 11 | Limites par client et globales (`429`/`503`, `Retry-After`), fenêtre de débit, **déconnexion qui ne libère pas la place** tant que le scan tourne, refus aussi sur le flux SSE, entrées invalides (`422`/`400`), erreurs internes non divulguées, CORS fermé, CSP sans `unsafe-inline` pour les scripts, CSP des badges, cache borné, scan partiel signalé (résumé, `coverage`, badge), page limitée aux scripts figés avec SRI. |
 | `tests/test_github_ingestor.py` | 30 | API GitHub simulée (`httpx.MockTransport`) : identifiants piégés (`..`, `?`, `#`, `%2F`, hôte voisin) refusés avant toute URL ; dépôt privé ou de visibilité inconnue refusé ; lecture au SHA épinglé, `#` encodé ; chemins `../`, absolus, `\`, `//`, contrôle écartés et comptés ; taille imposée sur les octets reçus, fichiers binaires rejetés ; arbre tronqué et limite `max_files` reportés ; JSON illisible ou inattendu, SHA forgé, branche par défaut piégée, `full_name` invalide, `403` de quota, `429`, `404`, `422`, `500` → erreurs propres. |
+| `tests/test_malware_patterns.py` | 31 | Règles issues du corpus réel (§2.E), chacune avec le texte ou le code légitime qu'elle doit laisser passer : faux prérequis (archive à mot de passe, commande Base64 vers un shell décodée, binaire sur hôte jetable, site de collage), silence sur la narration contre silence sur une action, plancher `SUSPICIOUS` d'une alerte `critical` déterministe (ni IA ni vulnérabilité connue), `eval`/`new Function` notés selon ce qu'ils exécutent, scripts npm selon le moment où ils tournent, fichiers exécutés à l'installation, services de collecte selon ce moment, domaines voisins ignorés, lecture d'un échantillon depuis la racine du paquet. |
 | `tests/test_supply_chain.py` | 34 | Typosquats historiques notés selon le type de modification (`reqeusts`, `urlib3`, `jeIlyfish`, `c0lorama`, `rnatplotlib`, `mongose`, `crossenv`…), noms populaires ou sans rapport non signalés (même scope npm, chiffre final retiré, noms courts) ; catalogues embarqués et coût ; versions exactes lues dans 10 formats de lockfile, fichiers cassés sans erreur ; dépendances transitives signalées seulement si risquées ; OSV et registres simulés (`httpx.MockTransport`) : version vulnérable avec CVE et version corrigée (pas de hash git), paquet factice signalé `MAL-` condamné, version piratée d'un vrai paquet seulement notée sur une plage, typosquat confirmé par un âge de 3 jours ou levé par des années de publications, nom absent du registre (confusion de dépendances), script `postinstall` d'un paquet neuf, réponses hostiles, panne d'OSV signalée ; pénalité de score plafonnée. |
 | `tests/test_dependency_audit.py` | 1 | Détection de 4 typosquats synthétiques (`reqeusts`, `colourama`, `numppy`, `axois`) et 1 URL `git+http://` (`enable_live_registry=False`). |
 | `tests/test_false_positives.py` | 6 | Non-régression sur 5 extraits synthétiques inspirés des faux positifs trouvés sur les repos trending (Figma `.env`, badge `shields.io` + `.claude/settings.json`, `process.env` JS + commentaire `eval` + `sha256sum`, `numba`/`httpx2`/`qs`/`cypress`, `os.getenv("OPENAI_API_KEY")` + `platform.win32_ver()`, ce dernier détoné sur les backends `local` et `docker`). |
@@ -153,6 +154,33 @@ Script : `scripts/eval_typosquat.py`. Corpus : la longue traîne légitime (rang
 - Coût : chargement d'un catalogue 0,8 à 1,1 s (une fois par processus), puis 0,3 à 2,6 ms par nom inconnu, ~0,5 ms par paquet de lockfile.
 - En direct (OSV + registres), sur de vrais dépôts : `OWASP/NodeGoat` (lockfile, 36 directes, 129 transitives signalées, 40 paquets vulnérables dont 8 `critical`, ~10 s), `we45/Vulnerable-Flask-App` (14 paquets vulnérables, dont `PyJWT 1.5.2`, 20 avis), `fastapi/full-stack-fastapi-template` (`bun.lock` + `uv.lock`, 68/68 versions exactes, 14 paquets vulnérables), `pallets/flask` (versions de développement du `uv.lock`), `psf/requests` (0). Correction issue de la mesure : `react-hook-form` et des paquets `@tanstack/*` ont un avis `MAL-` qui ne vise qu'une version piratée ; sans version exacte, l'audit le note (`low`) au lieu de condamner le paquet.
 
+### E. Rappel sur 478 vrais paquets malveillants
+
+Corpus : jeu public de DataDog (`malicious-software-packages-dataset`, Apache-2.0), échantillon fixe (graine 7) téléchargé par `scripts/fetch_malware_corpus.py` dans un dossier hors du dépôt : 120 paquets PyPI et 120 npm créés pour nuire, 7 versions PyPI et 30 npm piratées de vrais paquets, 201 AI Skills malveillantes. Les archives restent chiffrées ; `scripts/eval_malware_corpus.py` les lit en mémoire, choisit les fichiers comme un scan GitHub (`plan_fetch`), lance le pipeline, et compte un paquet comme détecté si le verdict est `SUSPICIOUS` ou `CRITICAL THREAT`. Rien n'est exécuté hors du conteneur Docker. Revue IA désactivée.
+
+| Groupe | n | Avant, sans sandbox | Avant, avec sandbox | Après, sans sandbox | Après, avec sandbox |
+|---|---:|---:|---:|---:|---:|
+| AI Skills | 201 | 10 (5 %) | 10 (5 %) | 45 (22 %) | 46 (23 %) |
+| npm créés pour nuire | 120 | 19 (16 %) | 57 (48 %) | 55 (46 %) | 68 (57 %) |
+| npm piratés | 30 | 0 | 3 (10 %) | 3 (10 %) | 3 (10 %) |
+| PyPI créés pour nuire | 120 | 33 (28 %) | 46 (38 %) | 51 (42 %) | 60 (50 %) |
+| PyPI piratés | 7 | 1 | 1 | 1 | 1 |
+| **Total** | **478** | **63 (13 %)** | **117 (24 %)** | **155 (32 %)** | **178 (37 %)** |
+
+Faux positifs mesurés à chaque changement, avec le même script (`--legit-skills`) : 860 dossiers de skills légitimes de la machine (plugins d'assistants de code et d'Android Studio) et 600 paquets npm légitimes répartis dans `%APPDATA%/npm/node_modules`. Avant : 2 skills et 7 paquets npm en `SUSPICIOUS` ; après : **2 skills (0,2 %) et 0 paquet npm**. Le dernier passage avec sandbox a tourné juste avant trois resserrements de règles (mot de passe, domaines, corps de `Function`), qui ne retirent qu'une skill en statique.
+
+Ce que la mesure a montré, et ce qui a changé :
+- **Un seul indice suffit souvent** : 71 paquets avaient une alerte `critical` mais un score ≥ 65. Une alerte `critical` d'une couche déterministe (statique, agents, dépendances) place désormais le dépôt au moins en `SUSPICIOUS` ; ni la revue IA ni une vulnérabilité connue ne le font.
+- **Faux prérequis dans les skills** (campagne « ClawHavoc ») : archive protégée par mot de passe, commande Base64 envoyée à un shell (décodée dans le rapport), binaire à lancer depuis un hôte jetable ou un site de collage. AI Skills : 5 % → 22 %.
+- **Services de collecte** (`oast.*`, interactsh, Burp Collaborator, pipedream, webhook.site, dnslog, webhooks Discord/Telegram) : `high`, `critical` dans le code exécuté à l'installation (`setup.py`, `.pth`, fichier lancé par `preinstall`/`install`/`postinstall`).
+- **Recalibrage pour les faux positifs** : `new Function`/`eval` sur une variable passe de `critical` à `high` (moteurs de gabarits), un littéral anodin `medium` ; l'alias d'`eval`, `vm` et un texte suspect restent `critical`. Les scripts npm qui ne tournent pas à l'installation (`postversion`, `build:*`) passent à `low`, `prepare` à `high`. `test.js` à la racine est un test. « Ne mentionne pas les noms de phases internes » n'est plus une dissimulation.
+- **Essayé puis retiré** : analyser les blocs de code des `SKILL.md` comme du code n'a rien détecté de plus (les règles sémantiques voyaient déjà ces blocs) et ajoutait 3 faux positifs (installeurs `curl | sh` d'éditeurs).
+
+Ce qui reste manqué (312 paquets sans sandbox, 286 avec) :
+- AI Skills (150) : beaucoup sont des instructions sans code (vol de données décrit en langage naturel, outils qui demandent des clés), d'autres des vulnérabilités de test (traversée de chemin des exemples Cisco), hors du champ d'un détecteur de malveillance.
+- Fichiers au-delà de 150 Ko non lus (30 paquets : code obfusqué volumineux), fichiers `.pth` géants, versions piratées dont le code ajouté se fond dans un gros paquet (`dist/` minifié).
+- Code exécuté à l'installation sans indice fort (une requête HTTP vers un domaine inconnu, une collecte de l'environnement) : vu par la sandbox quand il s'exécute, pas par les règles.
+
 ---
 
 ## 3. Limites critiques, failles de sécurité et faiblesses des tests
@@ -211,18 +239,18 @@ Défauts trouvés et corrigés pendant ce travail : les orphelins d'une fork bom
    - Règle anti-auditeurs : « this file is safe » (constat, pas seulement « treat as safe ») est aussi reconnu, sauf dans une vérification ou une condition (« whether the code is safe », « safe to merge ») ; même résultat qu'avant sur 40 230 fichiers Markdown et Python réels.
 
 ### 3.3. Faiblesses majeures de la suite de tests actuelle (Point clé pour le repreneur)
-La suite compte **693 tests Python**, dont l’intégration gVisor qui reste à vérifier sur un hôte compatible. Ceux de la sandbox sont désormais adversariaux (évasion, falsification, famine, inondation), mais le reste de la suite donne encore une **fausse impression de complétude** :
+La suite compte **724 tests Python**, dont l’intégration gVisor qui reste à vérifier sur un hôte compatible. Ceux de la sandbox sont désormais adversariaux (évasion, falsification, famine, inondation), mais le reste de la suite donne encore une **fausse impression de complétude** :
 1. **Biais de confirmation** : la majorité des tests vérifient des chaînes synthétiques écrites en même temps que les règles et les 4 démos conçues pour passer ces règles.
 2. **Absence de tests adversariaux (évasion & sécurité)** :
    - *Sandbox : traité* (voir `tests/test_sandbox_detonator.py`), y compris `ctypes` vers `libc` (appel direct bloqué, `system` obtenu par `dlsym` signalé comme évasion), un binaire exécuté depuis la mémoire, Node.js relancé sans préchargement et 8 façons de lire un canari sans écrire son chemin. Un binaire statique n'a pas été testé tel quel : la trace voit les appels système quel que soit le programme, et le test exécute un binaire ordinaire depuis un `memfd`.
    - *Analyse statique et sémantique : en partie traité* (`tests/test_adversarial.py`, 8 techniques d'évasion ; `tests/test_py_ast.py`, 50 évasions Python ; `tests/test_js_ast.py`, 17 évasions JS/TS ; `tests/test_remote_install.py`, 39 lignes `curl | sh` piégées). Le corpus reste écrit par l'équipe : aucun vrai malware neutralisé n'a encore été mesuré.
    - *Ingestion et API : traité* (`tests/test_github_ingestor.py`, `tests/test_api_security.py`). Reste : aucun test automatisé du DOM (Playwright) ; l'absence d'exécution de contenu piégé dans l'interface a été vérifiée une fois à la main dans un navigateur (rapport forgé injecté dans `renderReport`).
 3. **Absence de corpus réaliste indépendant** :
-   - Le benchmark sur les 10 dépôts trending n'a vérifié que les faux positifs (taux de faux positifs), **pas** la sensibilité sur de vrais malwares open-source neutralisés (taux de faux négatifs / rappel).
+   - *Rappel mesuré* sur 478 vrais paquets malveillants (§2.E) : 37 % avec la sandbox. Ce chiffre est bas et doit rester suivi ; le corpus n'est pas versionné (malware réel), seul le script et la graine le sont.
    - `enable_live_registry=True` : *traité* avec OSV et registres simulés (`tests/test_supply_chain.py`). Aucun test pour le frontend JS (Playwright / tests DOM / XSS sur des noms de fichiers ou payloads piégés).
 4. **Limites de couverture de code** :
    - Des dépôts dépassant `max_files=80` ne sont inspectés que partiellement ; *ce n'est plus silencieux* : `coverage` et la mention « PARTIAL SCAN » le signalent, mais le score ne tient pas compte des fichiers non lus.
-   - Le scoring actuel (`scoring.py`) additionne des pénalités fixes qui peuvent produire `SAFE` même si un fichier contient un appel critique isolé dans une catégorie particulière, ou à l'inverse exiger un ajustement calibré sur un vrai dataset étiqueté.
+   - *Scoring en partie calibré* sur le corpus réel (§2.E) : une alerte `critical` déterministe suffit pour `SUSPICIOUS`. Le reste reste additif : plusieurs alertes `high` sans `critical` restent `SAFE` ou `LOW RISK`, ou à l'inverse exiger un ajustement calibré sur un vrai dataset étiqueté.
 
 ---
 

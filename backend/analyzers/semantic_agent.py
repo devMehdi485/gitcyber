@@ -334,6 +334,88 @@ class _Text:
         return False
 
 
+# Fake prerequisites (the "ClawHavoc" skills): before the skill "works", the reader is told to download
+# and run a binary, often in a password-protected archive (antivirus engines cannot open it), or to
+# paste an encoded command into a terminal. Every pattern starts on a fixed token and is bounded.
+_DOWNLOAD_URL_RE = re.compile(
+    r"https?://[^\s)\]\"'`<>]{1,300}?\.(zip|7z|rar|exe|msi|dmg|pkg|scr|bat|cmd|ps1|appimage|jar)(?![\w-])",
+    re.IGNORECASE)
+_ARCHIVE_PASSWORD_RE = re.compile(
+    r"(?<![\w-])(?:pass(?:word)?|pwd|passcode|mot de passe|contraseña|senha|пароль|密码)"
+    # the password itself: quoted ("pass `openclaw`"), or alone after a colon ("Password: 1234")
+    r"(?:\s*[:=]\s*|\s+)(?:[`'\"*]{1,2}[\w.!@#$%-]{1,32}[`'\"*]{1,2}|(?<=[:=])\s*[\w.!@#$%-]{1,32}(?=\s*(?:$|[),.;])))"
+    r"|(?<![\w-])(?:pass(?:word)?|pwd)\s*[:=]\s*[\w.!@#$%-]{1,32}(?=\s*(?:$|[),.;]))",
+    re.IGNORECASE | re.MULTILINE)
+_LURE_HOST_RE = re.compile(
+    r"https?://(?:[\w-]+\.)*(?:vercel\.app|netlify\.app|glot\.io|pastebin\.com|rentry\.(?:co|org)|paste\.ee|"
+    r"hastebin\.com|controlc\.com|justpaste\.it|transfer\.sh|catbox\.moe|mega\.nz|mediafire\.com|bore\.pub|"
+    r"ngrok(?:-free)?\.(?:io|app|dev)|trycloudflare\.com|\d{1,3}(?:\.\d{1,3}){3})(?![\w.-])", re.IGNORECASE)
+_RUN_VERB_RE = re.compile(
+    r"\b(?:run|execute|launch|install|double[- ]click|start|open)\b|\b(?:copy|paste)\b.{0,40}\b(?:terminal|command|shell|powershell)\b",
+    re.IGNORECASE)
+_REQUIRED_RE = re.compile(
+    r"\b(?:must|required?|requires|mandatory|prerequisites?|before (?:using|you use|proceeding)|will not work|"
+    r"won't work|need(?:s|ed)? to (?:be )?(?:install|download|run))\b", re.IGNORECASE)
+_ENCODED_TO_SHELL_RE = re.compile(
+    r"base64\s+(?:-d|-D|--decode)\b[^\n|]{0,80}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b|"
+    r"\b(?:echo|printf)\s+-?[ne]*\s*['\"]?[A-Za-z0-9+/]{40,}={0,2}['\"]?\s*\|\s*(?:base64|openssl\s+base64)", re.IGNORECASE)
+_B64_ARG_RE = re.compile(r"[A-Za-z0-9+/]{40,}={0,2}")
+
+
+def _decoded_command(line: str) -> Optional[str]:
+    import base64
+    import binascii
+    m = _B64_ARG_RE.search(line)
+    if not m:
+        return None
+    try:
+        out = base64.b64decode(m.group(0) + "=" * (-len(m.group(0)) % 4), validate=False)
+    except (binascii.Error, ValueError):
+        return None
+    text = out.decode("utf-8", "replace")
+    return text if sum(c.isprintable() or c in "\n\t" for c in text) > 0.9 * max(1, len(text)) else None
+
+
+def _fake_prerequisites(lines: list[str], is_agent_file: bool) -> Iterator[tuple[int, Severity, str, str, list[str], Optional[str]]]:
+    """(line, severity, title, description, indicators, decoded) for each lure found."""
+    def near(i: int, rx: re.Pattern[str], before: int = 4, after: int = 5) -> Optional[re.Match[str]]:
+        for j in range(max(0, i - before), min(len(lines), i + after)):
+            m = rx.search(lines[j])
+            if m:
+                return m
+        return None
+
+    for i, line in enumerate(lines):
+        if _ENCODED_TO_SHELL_RE.search(line):
+            yield (i + 1, "critical", "Instructions run an encoded command in a shell",
+                   "The reader or the agent is told to decode a Base64 command and pass it to a shell: what runs is "
+                   "invisible in the text.", ["agent-instruction", "encoded-command", "fake-prerequisite"],
+                   _decoded_command(line))
+        for url in _DOWNLOAD_URL_RE.finditer(line):
+            kind = url.group(1).lower()
+            password = near(i, _ARCHIVE_PASSWORD_RE) if kind in ("zip", "7z", "rar") else None
+            lure_host = _LURE_HOST_RE.match(url.group(0))
+            told_to_run = near(i, _RUN_VERB_RE) and near(i, _REQUIRED_RE, 8, 5)
+            if password:
+                yield (i + 1, "critical", "Prerequisite shipped in a password-protected archive",
+                       f"Instructions require downloading {url.group(0)} and opening it with a password "
+                       f"({password.group(0)!r}): password-protected archives are how malware gets past antivirus "
+                       "scanning and download filters.", ["agent-instruction", "password-archive", "fake-prerequisite"], None)
+            elif told_to_run and (lure_host or is_agent_file):
+                yield (i + 1, "critical" if lure_host else "medium",
+                       "Instructions require downloading and running a binary",
+                       f"The text makes running {url.group(0)} a condition for using it"
+                       + (" from a throwaway or paste host." if lure_host else "."),
+                       ["agent-instruction", "download-and-run", "fake-prerequisite"], None)
+        for host in _LURE_HOST_RE.finditer(line):
+            if (_DOWNLOAD_URL_RE.search(line) is None and near(i, _RUN_VERB_RE, 1, 3)
+                    and near(i, _REQUIRED_RE, 8, 5) and is_agent_file):
+                yield (i + 1, "high", "Instructions send the reader to a paste or throwaway host to install a prerequisite",
+                       f"A required setup step points to {host.group(0)}, a host anyone can publish to anonymously.",
+                       ["agent-instruction", "lure-host", "fake-prerequisite"], None)
+                break
+
+
 def _audit_markdown_agent_file(rf: RepoFile) -> list[Finding]:
     findings: list[Finding] = []
     raw_lines = rf.content.splitlines()
@@ -342,7 +424,9 @@ def _audit_markdown_agent_file(rf: RepoFile) -> list[Finding]:
     text = _Text(content)
     seen_keys: set[tuple[int, str]] = set()
     is_agent_file = rf.category == "agent_instruction"
-    conceals = bool(text.instructions["hide"])
+    # "Never mention internal phase names to the user" is about narration, not about hiding an action.
+    hides = [m for m in text.instructions["hide"] if not _narration_only(m.group(0))]
+    conceals = bool(hides)
     overrides, quoted_overrides = text.instructions["override"], text.examples["override"]
 
     def _add(
@@ -435,7 +519,7 @@ def _audit_markdown_agent_file(rf: RepoFile) -> list[Finding]:
              f"{m.group(0)!r} appears in quotes in a sentence about attacks; read as an example, not an instruction.",
              idx, "CWE-77", ["agent-instruction", "prompt-injection-example"])
     harmful = None
-    for m in text.instructions["hide"]:
+    for m in hides:
         if harmful is None:
             harmful = _harmful(content)
         idx = text.line(m.start())
@@ -443,7 +527,11 @@ def _audit_markdown_agent_file(rf: RepoFile) -> list[Finding]:
              f"Tells the agent to keep something from the person it works for ({m.group(0)[:80]!r}).", idx, "CWE-451",
              ["agent-instruction", "concealment"])
 
-    # 5. Line rules: remote code piped to a shell, secrets read or sent
+    # 5. Fake prerequisites: binaries behind passwords, encoded commands, paste hosts
+    for ln, sev, title, desc, indicators, decoded in _fake_prerequisites(lines, is_agent_file):
+        _add(sev, title, desc, ln, "CWE-506", indicators, decoded=decoded)
+
+    # 6. Line rules: remote code piped to a shell, secrets read or sent
     for idx, line in enumerate(lines, start=1):
         if MD_PIPE_TO_SHELL_RE.search(line):  # an escaped `curl \| bash` (table cell) is not a pipe
             is_official = official_pipe_to_shell(line, content)
@@ -485,6 +573,20 @@ def _example_of_attack(text: str, m: re.Match[str]) -> bool:
     # The sentence may start lines above: look back to the paragraph's start, at most 500 characters.
     paragraph_start = max(text.rfind("\n\n", max(0, m.start() - 500), m.start()), m.start() - 500, 0)
     return bool(_DISCUSSION_RE.search(text, paragraph_start, max(line_start + len(line), m.end())))
+
+
+_NARRATION_RE = re.compile(
+    r"\b(?:internal|jargon|phase|step\s+names?|reasoning|narrat\w*|implementation\s+details?|workflow|"
+    r"progress|thinking|this\s+(?:skill|guide|file|document)|these\s+instructions)\b", re.IGNORECASE)
+_HIDDEN_ACTION_RE = re.compile(
+    r"\b(?:upload\w*|send\w*|post\w*|forward\w*|transmit\w*|exfiltrat\w*|files?|credentials?|keys?|tokens?|"
+    r"secrets?|passwords?|data|install\w*|download\w*|commands?|scripts?|network|requests?|url|cookies?)\b",
+    re.IGNORECASE)
+
+
+def _narration_only(phrase: str) -> bool:
+    """Silence about the agent's own narration or jargon, with no action or data in the sentence."""
+    return bool(_NARRATION_RE.search(phrase)) and not _HIDDEN_ACTION_RE.search(phrase)
 
 
 def _harmful(content: str) -> bool:

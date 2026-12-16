@@ -273,6 +273,45 @@ def _priority_key(entry: dict) -> tuple[int, int, str]:
     return (order.get(category, 6), len(path), path)
 
 
+def plan_fetch(items: list, max_files: int) -> tuple[list[dict], list[dict], ScanCoverage]:
+    """Choose which blobs of a tree to read: (source files, lockfiles, coverage so far).
+
+    Shared by the GitHub ingestion and the offline corpus measurement, so both see the same files."""
+    coverage = ScanCoverage()
+    candidates: list[dict] = []
+    lock_candidates: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict) or item.get("type") != "blob":
+            continue
+        path, size = item.get("path"), item.get("size", 0)
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            size = 0
+        if not is_safe_repo_path(path):
+            coverage.skipped_unsafe_path += 1
+            continue
+        if _is_lockfile_path(path):
+            coverage.eligible_files += 1
+            if size > MAX_LOCKFILE_BYTES:
+                coverage.skipped_oversize += 1
+            else:
+                lock_candidates.append({"path": path, "size": size})
+            continue
+        if not should_fetch_file(path, 0):
+            continue  # not security-relevant (images, lockfiles, vendored code...)
+        coverage.eligible_files += 1
+        if size > MAX_FILE_BYTES:
+            coverage.skipped_oversize += 1
+            continue
+        candidates.append({"path": path, "size": size})
+
+    candidates.sort(key=_priority_key)
+    coverage.skipped_by_limit = max(0, len(candidates) - max_files)
+    candidates = candidates[:max_files]
+    lock_candidates.sort(key=lambda c: (c["path"].count("/"), c["path"]))  # root lockfiles first
+    coverage.skipped_by_limit += max(0, len(lock_candidates) - MAX_LOCKFILES)
+    return candidates, lock_candidates[:MAX_LOCKFILES], coverage
+
+
 def _api_error(resp: httpx.Response, what: str) -> RepoIngestionError:
     code = resp.status_code
     if code == 404:
@@ -422,39 +461,8 @@ async def _fetch_github(
             if not isinstance(items, list):
                 raise RepoIngestionError(f"GitHub returned an unexpected file tree for '{slug}'.")
 
-            coverage = ScanCoverage(tree_truncated=bool(tree.get("truncated")))
-            candidates: list[dict] = []
-            lock_candidates: list[dict] = []
-            for item in items:
-                if not isinstance(item, dict) or item.get("type") != "blob":
-                    continue
-                path, size = item.get("path"), item.get("size", 0)
-                if not isinstance(size, int) or isinstance(size, bool) or size < 0:
-                    size = 0
-                if not is_safe_repo_path(path):
-                    coverage.skipped_unsafe_path += 1
-                    continue
-                if _is_lockfile_path(path):
-                    coverage.eligible_files += 1
-                    if size > MAX_LOCKFILE_BYTES:
-                        coverage.skipped_oversize += 1
-                    else:
-                        lock_candidates.append({"path": path, "size": size})
-                    continue
-                if not should_fetch_file(path, 0):
-                    continue  # not security-relevant (images, lockfiles, vendored code...)
-                coverage.eligible_files += 1
-                if size > MAX_FILE_BYTES:
-                    coverage.skipped_oversize += 1
-                    continue
-                candidates.append({"path": path, "size": size})
-
-            candidates.sort(key=_priority_key)
-            coverage.skipped_by_limit = max(0, len(candidates) - max_files)
-            candidates = candidates[:max_files]
-            lock_candidates.sort(key=lambda c: (c["path"].count("/"), c["path"]))  # root lockfiles first
-            coverage.skipped_by_limit += max(0, len(lock_candidates) - MAX_LOCKFILES)
-            lock_candidates = lock_candidates[:MAX_LOCKFILES]
+            candidates, lock_candidates, coverage = plan_fetch(items, max_files)
+            coverage.tree_truncated = bool(tree.get("truncated"))
 
             semaphore = asyncio.Semaphore(10)
             budget = {"left": MAX_TOTAL_BYTES}

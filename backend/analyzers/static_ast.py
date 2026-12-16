@@ -40,7 +40,7 @@ def _is_test_or_example_path(path: str) -> bool:
     if any(seg in _TEST_SEGMENTS for seg in parts[:-1]):
         return True
     base = parts[-1]
-    if base.startswith("test_") or base == "conftest.py":
+    if base.startswith("test_") or base in ("conftest.py", "test.js", "tests.js", "test.mjs", "test.cjs", "test.ts"):
         return True
     return base.endswith((
         "_test.py",
@@ -193,19 +193,22 @@ def _scan_package_json_scripts(rf: RepoFile) -> list[Finding]:
         r"(curl\s|wget\s|\|\s*(sh|bash)\b|node\s+-e|powershell|base64|child_process|\bnc\s|/dev/tcp/)",
         re.IGNORECASE,
     )
-    lifecycle_hooks = {"preinstall", "install", "postinstall", "prepare", "prepublish"}
+    # Only these run when someone installs the package; prepare/prepublish run on git installs
+    # and in the package's own folder; the rest (version, build, test...) only for its maintainers.
+    install_hooks = {"preinstall", "install", "postinstall"}
+    dev_install_hooks = {"prepare", "prepublish"}
 
     for script_name, cmd in scripts.items():
         if not isinstance(cmd, str):
             continue
-        is_lifecycle = script_name.lower() in lifecycle_hooks
+        hook = script_name.lower()
         has_suspicious = bool(suspicious_re.search(cmd))
         if has_suspicious:
             lineno = next(
                 (i for i, ln in enumerate(lines, start=1) if f'"{script_name}"' in ln),
                 1,
             )
-            sev: Severity = "critical" if is_lifecycle else "high"
+            sev: Severity = "critical" if hook in install_hooks else "high" if hook in dev_install_hooks else "low"
             findings.append(
                 Finding(
                     id=f"pkgscript-{rf.path}-{lineno}",
@@ -370,6 +373,68 @@ def _analysis_failure(rf: RepoFile, exc: Exception) -> Finding:
     )
 
 
+# Services whose only use in a package is collecting what the code sends out: out-of-band testing
+# hosts, request bins, DNS loggers. Chat webhooks are also how stealers report, but bots use them too.
+_EXFIL_SERVICE_RE = re.compile(
+    r"(?<![\w-])(?<![^/]/)(?:[\w-]+\.)*(?:oast\.(?:fun|pro|live|site|online|me)|interact\.sh|interactsh\.com|"
+    r"burpcollaborator\.net|oastify\.com|pipedream\.net|webhook\.site|requestbin\.(?:com|net)|"
+    r"canarytokens\.(?:com|org)|dnslog\.(?:cn|link)|ceye\.io|beeceptor\.com|bore\.pub|"
+    r"(?:[\w-]+\.)?trycloudflare\.com|ngrok(?:-free)?\.(?:io|app|dev))(?!\.?[\w-])", re.IGNORECASE)
+_CHAT_WEBHOOK_RE = re.compile(
+    r"discord(?:app)?\.com/api/webhooks/|api\.telegram\.org/bot", re.IGNORECASE)
+_HOOK_FILE_RE = re.compile(r"\b(?:node|python3?|sh|bash)\s+(?:\./)?([\w./-]+\.(?:c?js|mjs|py|sh))\b")
+
+
+def install_time_paths(files: list[RepoFile]) -> set[str]:
+    """Files that run when someone installs the package: setup.py, .pth files, and the scripts
+    launched by npm install hooks."""
+    out: set[str] = set()
+    for rf in files:
+        norm = rf.path.replace("\\", "/")
+        base = norm.lower().rsplit("/", 1)[-1]
+        folder = norm.rsplit("/", 1)[0] + "/" if "/" in norm else ""
+        if base == "setup.py" or base.endswith(".pth"):
+            out.add(norm)
+        elif base == "package.json":
+            try:
+                scripts = json.loads(rf.content).get("scripts") or {}
+            except (json.JSONDecodeError, AttributeError):
+                continue
+            if not isinstance(scripts, dict):
+                continue
+            for hook in ("preinstall", "install", "postinstall"):
+                cmd = scripts.get(hook)
+                if isinstance(cmd, str):
+                    out.update(folder + m.group(1).lstrip("./") for m in _HOOK_FILE_RE.finditer(cmd))
+    return out
+
+
+def _exfil_endpoints(rf: RepoFile, install_time: bool) -> list[Finding]:
+    findings: list[Finding] = []
+    if rf.language not in {"python", "javascript", "typescript", "shell", "json"}:
+        return findings
+    for n, line in enumerate(rf.content.splitlines()[:20000], start=1):
+        service = _EXFIL_SERVICE_RE.search(line[:4000])
+        webhook = None if service else _CHAT_WEBHOOK_RE.search(line[:4000])
+        if not (service or webhook):
+            continue
+        if service:
+            sev: Severity = "critical" if install_time else "high"
+            what = f"{service.group(0)}, a service that only collects what is sent to it"
+        else:
+            sev = "high" if install_time else "medium"
+            what = "a chat webhook, a common drop box for stolen data"
+        findings.append(Finding(
+            id=f"exfil-{rf.path}-{n}", layer="static_ast", severity=sev,
+            title="Data sent to an out-of-band collection endpoint",
+            description=f"{rf.path}:{n} contacts {what}" + (", in code that runs at install time." if install_time else "."),
+            file_path=rf.path.replace("\\", "/"), line=n, code_snippet=line.strip()[:220], cwe="CWE-200",
+            indicators=["exfil-endpoint"] + (["install-time"] if install_time else [])))
+        if len(findings) >= 5:
+            break
+    return findings
+
+
 def analyze_static_ast(files: list[RepoFile]) -> tuple[list[Finding], list[tuple[str, str]]]:
     """Run recursive Python AST + obfuscation decoding + JS/Shell/Build analysis across all repo files."""
     findings: list[Finding] = []
@@ -377,9 +442,11 @@ def analyze_static_ast(files: list[RepoFile]) -> tuple[list[Finding], list[tuple
     py_modules = build_python_module_map(files)
     repo_paths = {rf.path.replace("\\", "/") for rf in files}
 
+    install_time = install_time_paths(files)
     for rf in files:
         try:
             file_findings, file_edges = _analyze_file(rf, py_modules, repo_paths)
+            file_findings += _exfil_endpoints(rf, rf.path.replace("\\", "/") in install_time)
         except Exception as exc:  # one hostile file must not cost the whole scan its report
             file_findings, file_edges = [_analysis_failure(rf, exc)], []
         findings.extend(file_findings)

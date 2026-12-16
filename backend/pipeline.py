@@ -96,12 +96,15 @@ def _build_file_summaries(
     return summaries
 
 
-async def run_scan(request: ScanRequest, progress_cb: ProgressCallback = None) -> ScanReport:
-    """Execute the full 6-stage GitCyber pipeline and return a complete ScanReport."""
+async def run_scan(request: ScanRequest, progress_cb: ProgressCallback = None, fetch_override=None) -> ScanReport:
+    """Execute the full 6-stage GitCyber pipeline and return a complete ScanReport.
+
+    `fetch_override` (offline measurements only, never exposed by the API) replaces the GitHub
+    ingestion with a function returning a ready RepoSnapshot."""
     t0 = time.perf_counter()
 
     await _emit(progress_cb, "ingestion", 15, f"Mapping repository tree for {request.repo_url}...")
-    snapshot = await fetch_repository(request.repo_url, max_files=request.max_files)
+    snapshot = await (fetch_override or fetch_repository)(request.repo_url, max_files=request.max_files)
     repo_name, canonical_url, branch, is_demo, files = (
         snapshot.repo_name, snapshot.canonical_url, snapshot.branch, snapshot.is_demo, snapshot.files
     )
