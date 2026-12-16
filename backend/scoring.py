@@ -85,6 +85,13 @@ def compute_score(
     ai_pen = min(AI_PENALTY_CAP, ai_pen)
 
     overall = max(0, 100 - (static_pen + dep_pen + sem_pen + sbx_pen + ai_pen))
+    # Real malware often leaves one unambiguous trace (an encoded command piped to a shell, a
+    # binary behind an archive password): one critical finding from a deterministic layer is
+    # enough for SUSPICIOUS. Measured on 478 real malicious packages and 864 legitimate skills
+    # (STATUS.md 2.E). AI findings and known vulnerabilities never trigger it.
+    if any(f.severity == "critical" and f.layer in {"static_ast", "semantic_agent", "dependency"}
+           and "known-vulnerability" not in f.indicators for f in findings):
+        overall = min(overall, 64)
 
     if overall >= 85:
         verdict: Verdict = "SAFE"
