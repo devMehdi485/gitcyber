@@ -51,7 +51,15 @@ def compute_score(
     dep_pen += min(10, vuln_pen)
 
     by_severity = {"critical": 20, "high": 12, "medium": 4, "low": 1, "info": 0}
+    scored = set()
     for ev in sandbox_events:
+        # Preserve all observations in the report, but do not multiply the score
+        # when the same action runs under several profiles.
+        key = (ev.event_type, ev.file_path, ev.line, ev.target, ev.source, ev.evasion,
+               ev.blocked, ev.severity, bool(ev.canary_tokens_hit))
+        if key in scored:
+            continue
+        scored.add(key)
         if ev.evasion:
             # Going around the instrumentation is itself strong evidence of intent.
             sbx_pen += 15

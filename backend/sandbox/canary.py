@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import secrets
+import string
 from pathlib import Path
 
 
@@ -14,12 +15,16 @@ def generate_canary_material() -> dict:
     """
     tok = secrets.token_hex(6).upper()
 
-    aws_key = f"AKIA_CANARY_GITCYBER_{tok}"
-    aws_secret = f"wJalrXUtnFEMI/CANARY_GITCYBER_{tok}"
+    # Independent, throw-away values. No credential is read from the host.
+    def random_string(length, alphabet=string.ascii_letters + string.digits):
+        return "".join(secrets.choice(alphabet) for _ in range(length))
+
+    aws_key = "AKIA" + random_string(16, string.ascii_uppercase + string.digits)
+    aws_secret = random_string(40, string.ascii_letters + string.digits + "/+")
     openai_key = f"sk-proj-CANARY_GITCYBER_{tok}"
-    github_token = f"ghp_CANARY_GITCYBER_{tok}"
-    ssh_token = f"CANARY_SSH_KEY_GITCYBER_{tok}"
-    db_pass = f"CANARY_DB_PASS_{tok}"
+    github_token = "ghp_" + random_string(36)
+    ssh_token = random_string(64)
+    db_pass = secrets.token_urlsafe(18)
 
     tokens = [aws_key, aws_secret, openai_key, github_token, ssh_token, db_pass]
 

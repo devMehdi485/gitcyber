@@ -97,6 +97,7 @@ class SandboxEvent(BaseModel):
     canary_tokens_hit: list[str] = Field(default_factory=list)
     stack: list[str] = Field(default_factory=list)
     source: EventSource = "hook"
+    variant: str = "default"
     excerpt: Optional[str] = None
     sni: Optional[str] = None
     # True when the kernel trace saw something the Python instrumentation should have

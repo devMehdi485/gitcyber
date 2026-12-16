@@ -54,9 +54,9 @@ RUN apt-get update \\
  && apt-get install -y --no-install-recommends strace nodejs make curl netcat-openbsd iproute2 nftables tini \\
  && rm -rf /var/lib/apt/lists/* \\
  && (python -m compileall -q -j 0 /usr/local/lib/python3.12 >/dev/null || true) \\
- && for i in 0 1 2 3 4 5 6 7; do \\
+ && i=0 && for name in runner alex maya sam luca robin max jules; do \\
       useradd --no-create-home --user-group --uid $((1000 + i)) --home-dir /sandbox/home \\
-              --shell /bin/sh "dev$i"; \\
+              --shell /bin/sh "$name" || exit 1; i=$((i+1)); \\
     done
 LABEL org.gitcyber.sandbox="1"
 """
@@ -68,7 +68,7 @@ SANDBOX_IMAGE_TAG = "gitcyber-sandbox:" + hashlib.sha256(SANDBOX_DOCKERFILE.enco
 
 CONTAINER_ROOT = "/sandbox"
 CONTAINER_REPO = CONTAINER_ROOT + "/repo"
-SANDBOX_UID = 1000  # target i runs as uid 1000 + i (accounts dev0..dev7 in the image)
+SANDBOX_UID = 1000  # target i runs as uid 1000 + i
 MAX_DOCKER_TARGETS = 8
 _MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 
@@ -177,18 +177,18 @@ def prewarm() -> None:
 BOOTSTRAP_SOURCE = r'''
 import json, os, shutil, signal, socket, subprocess, sys, threading, time
 
-ROOT = "/sandbox"
-REPO = ROOT + "/repo"
-HOME = ROOT + "/home"
+ROOT = "/home" if BUNDLE["variants"] else "/sandbox"
+REPO = BUNDLE["repo_dir"]
+HOME = BUNDLE["fake_home"]
 HOOKS = ROOT + "/hooks"
 TMP = ROOT + "/tmp"
 PRIV = ROOT + "/private"
-BASE_UID = 1000  # target i runs as uid BASE_UID + i (accounts dev0..dev7)
+BASE_UID = 1000  # target i runs as uid BASE_UID + i
 MAX_TARGETS = 8
 PARALLEL = 4
 CGROUP = "/sys/fs/cgroup"
 MAX_HOOK_BYTES = 512 * 1024
-TRACE_SET = ("execve,execveat,connect,sendto,sendmsg,sendmmsg,open,openat,openat2,creat,"
+TRACE_SET = ("execve,execveat,socket,connect,sendto,sendmsg,sendmmsg,open,openat,openat2,creat,"
              "symlink,symlinkat,link,linkat,rename,renameat,renameat2,chdir,fchdir")
 
 
@@ -202,8 +202,10 @@ def _safe_join(base, rel):
 
 
 def _write(rel, content):
-    dest = _safe_join(ROOT, rel)
-    if dest is None or dest == ROOT or _inside(PRIV, dest):
+    folder, _, path = rel.partition("/")
+    base = {"repo": REPO, "home": HOME, "hooks": HOOKS}.get(folder)
+    dest = _safe_join(base, path) if base else None
+    if dest is None or dest == base:
         return
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     with open(dest, "w", encoding="utf-8", errors="ignore") as fh:
@@ -331,6 +333,7 @@ def _probe_strace(dropper):
 def _load_trace_parser(src):
     import types
     mod = types.ModuleType("kernel_trace")
+    mod.SANDBOX_LAYOUT = (ROOT, REPO, HOME)
     exec(compile(src, "kernel_trace", "exec"), mod.__dict__)
     return mod.TraceParser
 
@@ -379,6 +382,21 @@ def _core_command(t):
     if kind == "npm_script":
         return ["sh", "-c", t["command"]], here
     return None, None
+
+
+def _apply_variant(t, core, env):
+    if "variant" not in t:
+        return
+    arg = t["argument"]
+    if t["kind"] == "npm_script":
+        core.extend(["npm", arg])  # sh -c command $0 $1
+        env["npm_lifecycle_event"] = t["label"].rsplit("#", 1)[-1]
+    else:
+        core.append(arg)
+    if t["ci"]:
+        env.update(CI="true", GITHUB_ACTIONS="true", GITHUB_WORKSPACE=REPO,
+                   RUNNER_OS="Linux", GITHUB_REF="refs/heads/main")
+    env["GITCYBER_CLOCK_DAYS"] = str(t["days"])
 
 
 def _start_sinkhole(source, tokens):
@@ -492,7 +510,11 @@ def main():
         if core is None:
             return None
         r, w = os.pipe()
+        import pwd
         env = dict(env_base)
+        env["USER"] = env["LOGNAME"] = pwd.getpwuid(uid).pw_name
+        env["PWD"] = cwd
+        _apply_variant(t, core, env)
         env["GITCYBER_EVENT_FD"] = str(w)
         extra = {}
         fifo = PRIV + "/t%d" % idx
@@ -553,6 +575,8 @@ def main():
             "path": t["path"],
             "label": t["label"],
             "uid": uid,
+            "variant": t.get("variant", "default"),
+            "timeout": timeout,
             "timed_out": timed_out,
             "hook_lines": hook_raw.splitlines(),
             "kernel_events": list(parser.events),
@@ -653,7 +677,9 @@ exec setpriv --bounding-set=-net_admin,-setpcap -- /usr/bin/tini -- "$@"
 """
 
 
-def build_docker_command(container_name: str, image: str) -> list[str]:
+def build_docker_command(container_name: str, image: str, *, variants: bool = False) -> list[str]:
+    root = "/home" if variants else CONTAINER_ROOT
+    host = ("runner-" if variants else "dev-") + secrets.token_hex(4)
     docker = _docker_bin() or "docker"
     cmd = [
         docker, "run", "--rm", "-i",
@@ -676,9 +702,9 @@ def build_docker_command(container_name: str, image: str) -> list[str]:
         "--cpus", "2",
         "--ulimit", "nofile=256:256",
         "--ulimit", "fsize=33554432",
-        "--tmpfs", f"{CONTAINER_ROOT}:rw,noexec,nosuid,nodev,size=96m,mode=1777",
+        "--tmpfs", f"{root}:rw,noexec,nosuid,nodev,size=96m,mode=1777",
         "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777",
-        "--hostname", "sandbox",
+        "--hostname", host,
         "--label", "gitcyber.sandbox=1",
     ]
     runtime = os.environ.get("GITCYBER_DOCKER_RUNTIME", "").strip()
@@ -689,12 +715,12 @@ def build_docker_command(container_name: str, image: str) -> list[str]:
     return cmd
 
 
-def _force_remove(container_name: str) -> None:
+def _force_remove(container_name: str, timeout: float = 20) -> None:
     docker = _docker_bin()
     if not docker:
         return
     try:
-        subprocess.run([docker, "rm", "-f", container_name], capture_output=True, timeout=20)
+        subprocess.run([docker, "rm", "-f", container_name], capture_output=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -715,8 +741,9 @@ def _extract_result(stdout: bytes, nonce: str) -> Optional[dict]:
         return None
 
 
-def canary_container_paths(canary: dict) -> list[str]:
-    return [f"{CONTAINER_ROOT}/{rel}" for rel in canary["files"]]
+def canary_container_paths(canary: dict, repo=CONTAINER_REPO, home="/sandbox/home") -> list[str]:
+    roots = {"repo": repo, "home": home}
+    return [roots[folder] + "/" + name for folder, name in (p.split("/", 1) for p in canary["files"])]
 
 
 def run_in_docker(
@@ -726,6 +753,7 @@ def run_in_docker(
     hook_files: dict[str, str],
     timeout_per_file: float = 4.0,
     instrument: bool = True,
+    variants: Optional[list[dict]] = None,
 ) -> tuple[Optional[dict], Optional[str]]:
     """Detonate the `plan` targets inside a locked-down container.
 
@@ -739,6 +767,29 @@ def run_in_docker(
     image = sandbox_image()
     ensure_image(image)
 
+    result, error = _run_container(image, plan, repo_files, canary, hook_files, timeout_per_file, instrument)
+    if error or not variants or not instrument:
+        return result, error
+
+    # Rebuild the workspace from the snapshot. A baseline target may have modified
+    # files or filled its tmpfs. Reserve two seconds for cleanup of this second run.
+    extra, reason = _run_container(image, variants, repo_files, canary, hook_files,
+                                   min(2.0, timeout_per_file), True, variants=True)
+    if extra is None:
+        result["variant_error"] = reason
+    else:
+        result["variant_targets"] = extra["targets"]
+        result["variant_trace_mode"] = extra["trace_mode"]
+        result["capture_error"] = result.get("capture_error") or extra.get("capture_error")
+        if len(extra["targets"]) != len(variants):
+            result["variant_error"] = "Some replay targets did not start."
+    return result, None
+
+
+def _run_container(image, plan, repo_files, canary, hook_files, timeout_per_file, instrument, variants=False):
+    deadline = time.monotonic() + 15 if variants else None
+    home = "/home/runner" if variants else CONTAINER_ROOT + "/home"
+    repo = home + "/work/project/project" if variants else CONTAINER_REPO
     nonce = secrets.token_hex(16)
     files: dict[str, str] = {f"repo/{rel}": content for rel, content in repo_files.items()}
     files.update(canary["files"])
@@ -747,6 +798,9 @@ def run_in_docker(
 
     bundle = {
         "bootstrap": BOOTSTRAP_SOURCE,
+        "variants": variants,
+        "repo_dir": repo,
+        "fake_home": home,
         "nonce": nonce,
         "timeout_per_file": timeout_per_file,
         "instrument": instrument,
@@ -754,25 +808,28 @@ def run_in_docker(
         "files": files,
         "env_vars": canary["env_vars"],
         "canary_tokens": canary["tokens"],
-        "canary_paths": canary_container_paths(canary),
+        "canary_paths": canary_container_paths(canary, repo, home),
         "kernel_trace_src": _KERNEL_TRACE_SOURCE,
         "sinkhole_src": _SINKHOLE_SOURCE,
     }
 
     container_name = f"gitcyber-sbx-{secrets.token_hex(6)}"
-    cmd = build_docker_command(container_name, image)
+    cmd = build_docker_command(container_name, image, variants=variants)
+    data = json.dumps(bundle).encode("utf-8")
     wall_timeout = (timeout_per_file + 8.0) * max(1, len(plan)) + 40.0
+    if deadline:
+        wall_timeout = max(0.1, deadline - time.monotonic() - 2.0)
     try:
         proc = subprocess.run(
             cmd,
-            input=json.dumps(bundle).encode("utf-8"),
+            input=data,
             capture_output=True,
             timeout=wall_timeout,
         )
     except subprocess.TimeoutExpired:
         return None, f"sandbox container exceeded {wall_timeout:.0f}s wall-clock limit and was destroyed"
     finally:
-        _force_remove(container_name)
+        _force_remove(container_name, max(0.1, deadline - time.monotonic()) if deadline else 20)
 
     result = _extract_result(proc.stdout, nonce)
     if result is None:

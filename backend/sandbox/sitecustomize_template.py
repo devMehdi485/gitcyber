@@ -60,6 +60,37 @@ _CFG = _load_config()
 _ENABLED = bool(_CFG)
 
 if _ENABLED:
+    # Only replay targets receive a simulated wall clock. The supervisor measures
+    # its deadline in another process with the real monotonic clock.
+    _days = int(os.environ.get("GITCYBER_CLOCK_DAYS", "0"))
+    if _days:
+        import datetime as _dt
+
+        _offset = _days * 86400
+        _real_time, _real_ns, _real_sleep = time.time, time.time_ns, time.sleep
+        _real_local, _real_gmt = time.localtime, time.gmtime
+
+        class _FutureDateTime(_dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls.fromtimestamp(_real_time() + _offset, tz)
+
+            @classmethod
+            def utcnow(cls):
+                return cls.now(_dt.timezone.utc).replace(tzinfo=None)
+
+        class _FutureDate(_dt.date):
+            @classmethod
+            def today(cls):
+                return cls.fromtimestamp(_real_time() + _offset)
+
+        _dt.datetime, _dt.date = _FutureDateTime, _FutureDate
+        time.time = lambda: _real_time() + _offset
+        time.time_ns = lambda: _real_ns() + _offset * 1_000_000_000
+        time.localtime = lambda seconds=None: _real_local(time.time() if seconds is None else seconds)
+        time.gmtime = lambda seconds=None: _real_gmt(time.time() if seconds is None else seconds)
+        time.sleep = lambda seconds: _real_sleep(min(seconds, 0.02))
+
     _SINKHOLE = bool(_CFG.get("sinkhole"))
     _REPO_DIR = _norm(_CFG["repo_dir"])
     _FAKE_HOME = _norm(_CFG["fake_home"])
@@ -823,6 +854,7 @@ def main() -> None:
     if len(sys.argv) < 2:
         return
     target = os.path.abspath(sys.argv[1])
+    sys.argv = sys.argv[1:]
     target_dir = os.path.dirname(target)
     if target_dir and target_dir not in sys.path:
         sys.path.insert(0, target_dir)
@@ -870,6 +902,24 @@ NODE_PRELOAD_SOURCE = r'''// GitCyber Canary Sandbox: Node.js preload (loaded th
 // `require()` abort the script before its payload runs, hand back a permissive stub.
 // Nothing here blocks anything: the container and the kernel trace do that.
 'use strict';
+const days = Number(process.env.GITCYBER_CLOCK_DAYS);
+if (days > 0) {
+  const RealDate = Date;
+  const now = () => RealDate.now() + days * 86400000;
+  global.Date = new Proxy(RealDate, {
+    apply: () => new RealDate(now()).toString(),
+    construct: (target, args, ctor) => Reflect.construct(target, args.length ? args : [now()], ctor),
+    get: (target, key) => key === 'now' ? now : target[key],
+  });
+  const timers = require('timers');
+  const promises = require('timers/promises');
+  for (const key of ['setTimeout', 'setInterval']) {
+    const original = timers[key], promise = promises[key];
+    global[key] = timers[key] = (fn, ms, ...args) => original(fn, Math.min(ms ?? 1, 20), ...args);
+    promises[key] = (ms, ...args) => promise(Math.min(ms ?? 1, 20), ...args);
+  }
+  require('module').syncBuiltinESMExports();
+}
 const Module = require('module');
 const originalLoad = Module._load;
 

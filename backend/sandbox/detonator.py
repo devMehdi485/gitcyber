@@ -148,6 +148,26 @@ def merge_extra_targets(plan: list[dict], files: list[RepoFile], extra: list[dic
     return added
 
 
+def _variant_plan(plan: list[dict], files: list[RepoFile], findings: list[Finding]) -> list[dict]:
+    """Spend at most six replays on the first two entries of the ranked plan."""
+    profiles = (("ci-install", "install", True, 1826), ("ci-build", "build", True, 366),
+                ("future-help", "--help", False, 3653))
+    flagged = _best_ranks(findings)
+    sources = {_norm_path(f.path): f.content for f in files}
+    entries = []
+    for t in plan[:2]:
+        path = t["path"]
+        # Avoid an extra container for an ordinary library without a trigger.
+        if (t["kind"] == "python" and path not in flagged
+                and posixpath.basename(path) not in ("setup.py", "main.py", "app.py", "cli.py", "__main__.py")
+                and not any(word in sources.get(path, "") for word in
+                            ("CI", "GITHUB_", "argv", "sleep", "time.", "date.", "hostname"))):
+            continue
+        entries.append(t)
+    return [dict(t, variant=name, argument=arg, ci=ci, days=days)
+            for name, arg, ci, days in profiles for t in entries]
+
+
 def _safe_write_repo_files(repo_dir: Path, files: list[RepoFile]) -> None:
     repo_root = repo_dir.resolve()
     for rf in files:
@@ -196,7 +216,8 @@ def _dedupe_events(raw_events: list[SandboxEvent]) -> list[SandboxEvent]:
     seen = set()
     unique: list[SandboxEvent] = []
     for ev in raw_events:
-        key = (ev.event_type, ev.file_path, ev.line, ev.target, ev.source, ev.excerpt, tuple(ev.canary_tokens_hit))
+        key = (ev.variant, ev.event_type, ev.file_path, ev.line, ev.target, ev.source,
+               ev.evasion, ev.excerpt, tuple(ev.canary_tokens_hit))
         if key not in seen:
             seen.add(key)
             unique.append(ev)
@@ -210,7 +231,7 @@ def _finding(idx: str, ev: SandboxEvent, severity: str, title: str, snippet: str
         layer="canary_sandbox",
         severity=severity,
         title=title + origin,
-        description=ev.detail,
+        description=ev.detail if ev.variant == "default" else f"[{ev.variant}] {ev.detail}",
         file_path=ev.file_path or "<sandbox>",
         line=ev.line,
         code_snippet=snippet,
@@ -221,7 +242,7 @@ def _finding(idx: str, ev: SandboxEvent, severity: str, title: str, snippet: str
 
 def _correlate_findings(events: list[SandboxEvent]) -> list[Finding]:
     findings: list[Finding] = []
-    canary_files = {ev.file_path for ev in events if ev.event_type == "CANARY_ACCESS" and ev.file_path}
+    canary_files = {(ev.variant, ev.file_path) for ev in events if ev.event_type == "CANARY_ACCESS" and ev.file_path}
     evasions: dict[str, list[SandboxEvent]] = {}
 
     for idx, ev in enumerate(events, start=1):
@@ -229,7 +250,7 @@ def _correlate_findings(events: list[SandboxEvent]) -> list[Finding]:
             evasions.setdefault(ev.file_path or "<sandbox>", []).append(ev)
         is_exfil_chain = (
             ev.event_type in {"NET_CONNECT", "NET_DNS", "HTTP_REQUEST", "CANARY_EXFIL", "SUBPROCESS_BLOCKED", "PROCESS_EXEC"}
-            and ev.file_path in canary_files
+            and (ev.variant, ev.file_path) in canary_files
             and ev.severity in {"critical", "high"}
         )
         if ev.source == "sinkhole" and ev.canary_tokens_hit:
@@ -477,6 +498,7 @@ def _hook_event_dicts(lines: list[str]) -> list[dict]:
             continue
         ev.pop("excerpt", None)
         ev.pop("sni", None)
+        ev["variant"] = "default"
         ev["source"] = "hook"
         ev["evasion"] = False
         for key, limit in (("target", 300), ("detail", 500)):
@@ -566,6 +588,7 @@ def detonate_repository(
         },
         timeout_per_file=timeout_per_file,
         instrument=instrument,
+        variants=_variant_plan(plan, files, static_findings) if instrument else [],
     )
     if error or result is None:
         return [], [
@@ -581,18 +604,25 @@ def detonate_repository(
     raw: list[dict] = []
     executed: list[str] = []
     flooded: list[tuple[str, int]] = []
-    for t in result.get("targets", []):
-        executed.append(t["label"])
+    all_targets = result.get("targets", []) + result.get("variant_targets", [])
+    for t in all_targets:
+        if t["label"] not in executed:
+            executed.append(t["label"])
+        start = len(raw)
+        variant = t.get("variant", "default")
         hook_events = _hook_event_dicts(t.get("hook_lines", []))
         kernel_events = [dict(ev, source="kernel", file_path=t["path"]) for ev in t.get("kernel_events", [])]
         if t.get("kernel_omitted"):
             flooded.append((t["path"], int(t["kernel_omitted"])))
-        instrumented = instrument and t["kind"] == "python" and trace_on
+        traced = trace_on if variant == "default" else result.get("variant_trace_mode") != "off"
+        instrumented = instrument and t["kind"] == "python" and traced
         raw.extend(merge_with_hooks(hook_events, kernel_events, instrumented))
         raw.extend(_captures(t, hook_events, kernel_events))
         if t.get("timed_out"):
-            raw.append(_timeout_event(t["path"], t["label"], timeout_per_file))
+            raw.append(_timeout_event(t["path"], t["label"], t.get("timeout", timeout_per_file)))
         raw.extend(_resource_events(t))
+        for event in raw[start:]:
+            event["variant"] = variant
 
     events = _dedupe_events(_to_events(raw))
     findings = _correlate_findings(events)
@@ -614,13 +644,15 @@ def detonate_repository(
             cwe="CWE-693",
             indicators=["trace-flood", "kernel-trace"],
         ))
-    omitted = sum(t.get("capture_omitted", 0) for t in result.get("targets", []))
+    if result.get("variant_error"):
+        findings.append(_sandbox_notice("variants", "Sandbox Variants Incomplete", result["variant_error"], "medium"))
+    omitted = sum(t.get("capture_omitted", 0) for t in all_targets)
     if result.get("capture_error") or omitted:
         findings.append(_sandbox_notice(
             "capture", "Network Capture Incomplete",
             f"Decoy stopped or exceeded its per-target quota ({omitted} skipped).", "medium",
         ))
-    if not trace_on:
+    if not trace_on or result.get("variant_trace_mode") == "off":
         findings.append(
             _sandbox_notice(
                 "no-trace",

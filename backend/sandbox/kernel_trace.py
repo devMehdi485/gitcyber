@@ -27,10 +27,11 @@ import posixpath
 import re
 from typing import Iterable, Optional
 
-REPO_ROOT = "/sandbox/repo"
-HOOKS_ROOT = "/sandbox/hooks"
-PRIVATE_ROOT = "/sandbox/private"
-_WRITE_OK_ROOTS = ("/sandbox/repo", "/sandbox/home", "/sandbox/tmp", "/tmp", "/dev")
+# The orchestrator supplies the same paths it uses for the target and its hooks.
+_ROOT, REPO_ROOT, _HOME = globals().get("SANDBOX_LAYOUT", ("/sandbox", "/sandbox/repo", "/sandbox/home"))
+HOOKS_ROOT = _ROOT + "/hooks"
+PRIVATE_ROOT = _ROOT + "/private"
+_WRITE_OK_ROOTS = (REPO_ROOT, _HOME, _ROOT + "/tmp", "/tmp", "/dev")
 _CANARY_SUFFIXES = ("/.env", "/.ssh/id_rsa", "/.ssh/id_ed25519", "/.aws/credentials")
 _SECRET_DIR_SUFFIXES = ("/.ssh", "/.aws")
 _NET_TOOLS = {
@@ -187,7 +188,7 @@ _OPEN_MARKERS = ("O_WRONLY", "O_RDWR", "O_CREAT", "O_DIRECTORY", PRIVATE_ROOT, '
 _NUMERIC_DIRFD_RE = re.compile(r"openat2?\((?:0x[0-9a-fA-F]+|\d)")
 _LINK_VERBS = {"symlink": "symlinked", "symlinkat": "symlinked", "link": "hard-linked",
                "linkat": "hard-linked", "rename": "renamed", "renameat": "renamed", "renameat2": "renamed"}
-_PREFIXES = ("exec", "connect(", "send", "open", "creat(", "symlink", "link", "rename", "chdir(", "fchdir(")
+_PREFIXES = ("exec", "socket(", "connect(", "send", "open", "creat(", "symlink", "link", "rename", "chdir(", "fchdir(")
 # Each quoted path argument with the directory fd that precedes it in *at() calls, if any.
 _PATH_ARG_RE = re.compile(r'(?:(AT_FDCWD|\d+), )?"((?:[^"\\]|\\.)*)"')
 # /proc/self/fd/3/id_rsa, /dev/fd/3/id_rsa, /proc/self/cwd/id_rsa: aliases of a directory the
@@ -216,8 +217,9 @@ class TraceParser:
         self.cwd = cwd  # the directory the target was started in
         self.events: list[dict] = []
         self.omitted = 0
-        self._seen: set[tuple[str, str]] = set()
+        self._seen: set[tuple[str, str, bool]] = set()
         self._pending: dict[str, str] = {}
+        self._udp: set[tuple[str, str]] = set()
         self._first_exec_seen = False
         self._skip_execs: dict[str, int] = {}
         # (pid, fd) -> the path that fd was opened on, so a later openat(fd, "name") resolves to
@@ -264,8 +266,12 @@ class TraceParser:
         strings = [unescape(x) for x in _STR_RE.findall(body)]
         if name in ("execve", "execveat"):
             self._exec(pid, name, strings, failed)
+        elif name == "socket" and not failed:
+            self._udp.discard((pid, ret))
+            if "SOCK_DGRAM" in body and len(self._udp) < _MAX_FD_PATHS:
+                self._udp.add((pid, ret))
         elif name == "connect":
-            self._connect(body, err, failed)
+            self._connect(body, err, failed, (pid, body.partition(",")[0]) in self._udp)
         elif name in ("sendto", "sendmsg", "sendmmsg"):
             self._send(name, body, strings, err)
         elif name in ("open", "openat", "openat2", "creat"):
@@ -318,7 +324,7 @@ class TraceParser:
 
     # -- output --------------------------------------------------------------------
     def _add(self, ev: dict) -> None:
-        key = (ev["event_type"], ev["target"])
+        key = (ev["event_type"], ev["target"], ev.get("resolver_probe", False))
         if key in self._seen:
             return
         if len(self._seen) < _MAX_SEEN:
@@ -365,7 +371,7 @@ class TraceParser:
         self._add(_event("PROCESS_EXEC", _exec_severity(argv, cmd), False, cmd,
                          f"Kernel trace: process executed inside the sandbox: {cmd}", self.file_path))
 
-    def _connect(self, body: str, err: Optional[str], failed: bool) -> None:
+    def _connect(self, body: str, err: Optional[str], failed: bool, udp: bool) -> None:
         m4 = _INET_RE.search(body) or _INET6_RE.search(body)
         if not m4:
             return
@@ -377,8 +383,13 @@ class TraceParser:
             self._add(_event("NET_DNS", "high", True, f"{ip}:53",
                              f"Kernel trace: connection to DNS resolver {ip}:53 ({outcome})", self.file_path))
         else:
-            self._add(_event("NET_CONNECT", "critical", True, f"{ip}:{port}",
-                             f"Kernel trace: outbound connect() to {ip}:{port} ({outcome})", self.file_path))
+            event = _event("NET_CONNECT", "critical", True, f"{ip}:{port}",
+                           f"Kernel trace: outbound connect() to {ip}:{port} ({outcome})", self.file_path)
+            # glibc ranks IPv4 and IPv6 answers using UDP connect() before the
+            # application picks one for TCP. Keep both probes in the trace.
+            if udp and ip in {"192.0.2.1", "2001:db8::1"}:
+                event["resolver_probe"] = True
+            self._add(event)
 
     def _send(self, name: str, body: str, strings: list[bytes], err: Optional[str]) -> None:
         for payload in strings:
@@ -483,11 +494,14 @@ def merge_with_hooks(hook_events: list[dict], kernel_events: list[dict], instrum
                if h.get("event_type") in ("NET_DNS", "NET_CONNECT") and isinstance(h.get("target"), str)}
     sent = {tok for h in hook_events if h.get("event_type") == "CANARY_EXFIL"
             for tok in h.get("canary_tokens_hit", []) if isinstance(tok, str)}
+    resolved = any(("NET_DNS", e["target"]) in network for e in kernel_events if e["event_type"] == "NET_DNS")
     merged = list(hook_events)
     for ev in kernel_events:
         if ev["event_type"] == "CANARY_ACCESS" and secret_key(ev["target"]) in hook_canaries:
             continue  # the hooks reported it with file:line already
         reported = (ev["event_type"], ev["target"]) in network
+        if ev.get("resolver_probe") and resolved:
+            reported = True
         if ev["event_type"] == "CANARY_EXFIL":
             reported = bool(sent) and set(ev["canary_tokens_hit"]).issubset(sent)
         if instrumented and not reported:

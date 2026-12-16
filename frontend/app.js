@@ -386,6 +386,7 @@ function renderSandboxTab(report) {
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2">
               ${tag}${origin}${evasion}
+              <span class="text-slate-400">${escapeHtml(ev.variant || "default")}</span>
               <span class="font-bold text-white">${escapeHtml(ev.event_type)}</span>
               <span class="text-cyan-400">${escapeHtml(ev.file_path || "<runtime>")}${ev.line ? ":" + ev.line : ""}</span>
             </div>
