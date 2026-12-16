@@ -160,3 +160,17 @@ def test_hostile_or_broken_github_answers_become_clean_errors(kwargs, message):
 def test_demo_snapshot_is_complete():
     snap = asyncio.run(fetch_repository("demo/clean-fastapi-starter"))
     assert snap.is_demo and snap.coverage.complete and snap.commit_sha is None
+
+
+def test_lockfiles_are_fetched_apart_from_the_analyzed_files():
+    tree = {"tree": [
+        _blob("package.json", 30), _blob("package-lock.json", 900_000), _blob("api/poetry.lock", 50),
+        _blob("node_modules/x/package-lock.json", 50), _blob("huge/yarn.lock", 5_000_000),
+    ]}
+    raw = {"package.json": '{"dependencies":{"lodash":"^4.17.0"}}', "package-lock.json": "x" * 900_000,
+           "api/poetry.lock": '[[package]]\nname = "requests"\nversion = "2.19.0"\n'}
+    snap = _fetch(_fake_github(tree=tree, raw=raw))
+    # Code analyzers never see them; the dependency audit gets them, above the per-file cap.
+    assert [f.path for f in snap.files] == ["package.json"]
+    assert sorted(f.path for f in snap.lockfiles) == ["api/poetry.lock", "package-lock.json"]
+    assert snap.coverage.skipped_oversize == 1 and not snap.coverage.complete  # the 5 MB yarn.lock

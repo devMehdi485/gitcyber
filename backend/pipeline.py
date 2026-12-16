@@ -111,7 +111,7 @@ async def run_scan(request: ScanRequest, progress_cb: ProgressCallback = None) -
 
     await _emit(progress_cb, "dependencies", 50, "Auditing supply-chain manifests & typosquatting...")
     dependencies, dep_findings = await audit_dependencies(
-        files, enable_live_registry=request.enable_live_registry
+        files + snapshot.lockfiles, enable_live_registry=request.enable_live_registry
     )
 
     await _emit(progress_cb, "semantic", 65, "Scanning SKILL.md, AGENTS.md & MCP configs for prompt injection...")

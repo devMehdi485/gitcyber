@@ -7,7 +7,7 @@ const I18N = {
       "Le « GitDiagram » de la cybersécurité : analyse AST récursive, audit supply-chain, inspection des instructions d'agents (SKILL.md / MCP) et exécution dans un bac à sable canari avec blocage réseau en direct.",
     scan_btn: "Détoner & Auditer",
     opt_sandbox: "Détonation Canary Sandbox (hooks socket & open)",
-    opt_registry: "Vérification PyPI / npm en direct",
+    opt_registry: "Registres PyPI / npm et vulnérabilités (OSV) en direct",
     demo_heading: "Scénarios de détonation intégrés (1 clic)",
     kpi_ast: "AST Statique",
     kpi_deps: "Supply-Chain",
@@ -22,7 +22,7 @@ const I18N = {
       "The GitDiagram of Cybersecurity: recursive AST & obfuscation decoding, supply-chain typosquatting audit, AI agent instruction inspection (SKILL.md / MCP), and live Canary Sandbox detonation.",
     scan_btn: "Detonate & Audit",
     opt_sandbox: "Canary Sandbox Detonation (socket & open hooks)",
-    opt_registry: "Live PyPI / npm Registry Check",
+    opt_registry: "Live PyPI / npm registry & OSV vulnerability check",
     demo_heading: "Built-in Detonation Scenarios (1-click)",
     kpi_ast: "Static AST",
     kpi_deps: "Supply-Chain",
@@ -495,7 +495,7 @@ function renderAiTab(report, aiFindings) {
 function renderDepsTab(deps) {
   const el = document.getElementById("tab-deps");
   if (!deps.length) {
-    el.innerHTML = `<div class="text-sm text-slate-400">No dependency manifests (requirements.txt, pyproject.toml, package.json) found in this repository.</div>`;
+    el.innerHTML = `<div class="text-sm text-slate-400">No dependency manifests (requirements.txt, pyproject.toml, package.json) or lockfiles found in this repository.</div>`;
     return;
   }
 
@@ -507,16 +507,28 @@ function renderDepsTab(deps) {
           : d.risk === "warning"
           ? "bg-amber-500/20 text-amber-300 border-amber-500/40"
           : "bg-emerald-500/15 text-emerald-300 border-emerald-500/40";
-      const typo = d.typosquat_of
-        ? `<span class="text-red-300 font-semibold">Typosquat of <code>${escapeHtml(d.typosquat_of)}</code> (dist=${d.edit_distance})</span>`
-        : d.reasons?.length
-        ? `<span class="text-amber-300">${escapeHtml(d.reasons.join("; "))}</span>`
-        : `<span class="text-slate-500">Clean</span>`;
+      const notes = [];
+      if (d.typosquat_of) {
+        notes.push(`<span class="${d.risk === "malicious" ? "text-red-300 font-semibold" : "text-amber-300"}">Looks like <code>${escapeHtml(d.typosquat_of)}</code> (dist=${escapeHtml(String(d.edit_distance))})</span>`);
+      }
+      const reasons = (d.reasons || []).filter((r) => !r.startsWith("Possible typosquatting"));
+      if (reasons.length) notes.push(`<span class="text-amber-300">${escapeHtml(reasons.join("; "))}</span>`);
+      const vulns = d.vulnerabilities || [];
+      if (vulns.length) {
+        const shown = vulns.slice(0, 4).map((v) => `<code>${escapeHtml(v)}</code>`).join(", ");
+        notes.push(`<span class="text-orange-300">${vulns.length} known advisor${vulns.length === 1 ? "y" : "ies"}: ${shown}${vulns.length > 4 ? "…" : ""}</span>`);
+      }
+      const typo = notes.length ? notes.join("<br>") : `<span class="text-slate-500">Clean</span>`;
+      const installed =
+        d.version && d.version !== d.version_spec && d.version_spec !== "==" + d.version
+          ? ` <span class="text-slate-500">→ ${escapeHtml(d.version)}</span>`
+          : "";
+      const transitive = d.direct === false ? ` <span class="text-[10px] uppercase text-slate-500">transitive</span>` : "";
 
       return `
         <tr class="border-b border-slate-800/80 hover:bg-slate-800/30">
-          <td class="py-2.5 px-3 font-mono text-xs text-white">${escapeHtml(d.name)}</td>
-          <td class="py-2.5 px-3 font-mono text-xs text-slate-400">${escapeHtml(d.version_spec)}</td>
+          <td class="py-2.5 px-3 font-mono text-xs text-white">${escapeHtml(d.name)}${transitive}</td>
+          <td class="py-2.5 px-3 font-mono text-xs text-slate-400">${escapeHtml(d.version_spec)}${installed}</td>
           <td class="py-2.5 px-3 font-mono text-xs uppercase text-slate-400">${escapeHtml(d.ecosystem)}</td>
           <td class="py-2.5 px-3 font-mono text-xs text-cyan-400">${escapeHtml(d.source_file)}</td>
           <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded text-[10px] font-bold uppercase border ${riskCls}">${escapeHtml(d.risk)}</span></td>

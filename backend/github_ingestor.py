@@ -11,11 +11,17 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
+from backend.analyzers.lockfiles import LOCKFILE_NAMES
 from backend.demo_repos import get_demo_repo
 from backend.models import FileCategory, RepoFile, ScanCoverage
 
 MAX_FILE_BYTES = 150_000
 MAX_TOTAL_BYTES = 6_000_000  # whole snapshot, all files together
+# Lockfiles are only read by the dependency audit (exact versions for the vulnerability lookup),
+# never by the code analyzers, and are much larger than source files: their own caps.
+MAX_LOCKFILE_BYTES = 4_000_000
+MAX_LOCKFILES = 6
+MAX_LOCKFILE_TOTAL_BYTES = 12_000_000
 MAX_PATH_LEN = 400
 INGESTION_TIMEOUT_S = 60.0
 GITHUB_API = "https://api.github.com"
@@ -121,6 +127,7 @@ class RepoSnapshot:
     files: list[RepoFile]
     commit_sha: Optional[str] = None
     coverage: ScanCoverage = field(default_factory=ScanCoverage)
+    lockfiles: list[RepoFile] = field(default_factory=list)  # for the dependency audit only
 
 
 def parse_repo_identifier(raw: str) -> tuple[str, str, Optional[str], bool]:
@@ -213,6 +220,11 @@ def classify_file(path: str) -> tuple[str, FileCategory]:
         return _EXT_LANG_MAP.get(ext, "text"), "config"
 
     return _EXT_LANG_MAP.get(ext, "text"), "other"
+
+
+def _is_lockfile_path(path: str) -> bool:
+    parts = path.replace("\\", "/").split("/")
+    return parts[-1].lower() in LOCKFILE_NAMES and not any(p in _SKIP_DIRS for p in parts[:-1])
 
 
 def should_fetch_file(path: str, size: int) -> bool:
@@ -410,6 +422,7 @@ async def _fetch_github(
 
             coverage = ScanCoverage(tree_truncated=bool(tree.get("truncated")))
             candidates: list[dict] = []
+            lock_candidates: list[dict] = []
             for item in items:
                 if not isinstance(item, dict) or item.get("type") != "blob":
                     continue
@@ -418,6 +431,13 @@ async def _fetch_github(
                     size = 0
                 if not is_safe_repo_path(path):
                     coverage.skipped_unsafe_path += 1
+                    continue
+                if _is_lockfile_path(path):
+                    coverage.eligible_files += 1
+                    if size > MAX_LOCKFILE_BYTES:
+                        coverage.skipped_oversize += 1
+                    else:
+                        lock_candidates.append({"path": path, "size": size})
                     continue
                 if not should_fetch_file(path, 0):
                     continue  # not security-relevant (images, lockfiles, vendored code...)
@@ -430,25 +450,31 @@ async def _fetch_github(
             candidates.sort(key=_priority_key)
             coverage.skipped_by_limit = max(0, len(candidates) - max_files)
             candidates = candidates[:max_files]
+            lock_candidates.sort(key=lambda c: (c["path"].count("/"), c["path"]))  # root lockfiles first
+            coverage.skipped_by_limit += max(0, len(lock_candidates) - MAX_LOCKFILES)
+            lock_candidates = lock_candidates[:MAX_LOCKFILES]
 
             semaphore = asyncio.Semaphore(10)
             budget = {"left": MAX_TOTAL_BYTES}
 
-            async def _fetch_one(item: dict) -> Optional[RepoFile]:
+            lock_budget = {"left": MAX_LOCKFILE_TOTAL_BYTES}
+
+            async def _fetch_one(item: dict, lockfile: bool = False) -> Optional[RepoFile]:
                 path = item["path"]
                 raw_url = f"{GITHUB_RAW}/{slug}/{sha}/{quote(path, safe='/')}"
+                cap, pool = (MAX_LOCKFILE_BYTES, lock_budget) if lockfile else (MAX_FILE_BYTES, budget)
                 async with semaphore:
                     try:
-                        data = await _read_capped(client, raw_url, MAX_FILE_BYTES)
+                        data = await _read_capped(client, raw_url, cap)
                     except _TooLarge:
                         coverage.skipped_oversize += 1
                         return None
                     except httpx.HTTPError:
                         data = None
-                if data is None or b"\x00" in data or len(data) > budget["left"]:
+                if data is None or b"\x00" in data or len(data) > pool["left"]:
                     coverage.skipped_unreadable += 1
                     return None
-                budget["left"] -= len(data)
+                pool["left"] -= len(data)
                 lang, cat = classify_file(path)
                 return RepoFile(
                     path=path,
@@ -458,9 +484,11 @@ async def _fetch_github(
                     category=cat,
                 )
 
-            fetched = await asyncio.gather(*[_fetch_one(c) for c in candidates])
-            files = [f for f in fetched if f is not None]
-            coverage.fetched_files = len(files)
+            fetched = await asyncio.gather(*[_fetch_one(c) for c in candidates],
+                                           *[_fetch_one(c, lockfile=True) for c in lock_candidates])
+            files = [f for f in fetched[:len(candidates)] if f is not None]
+            locks = [f for f in fetched[len(candidates):] if f is not None]
+            coverage.fetched_files = len(files) + len(locks)
             coverage.complete = not (
                 coverage.tree_truncated
                 or coverage.skipped_by_limit
@@ -468,7 +496,7 @@ async def _fetch_github(
                 or coverage.skipped_unreadable
                 or coverage.skipped_unsafe_path
             )
-            return RepoSnapshot(slug, f"https://github.com/{slug}", ref, False, files, sha, coverage)
+            return RepoSnapshot(slug, f"https://github.com/{slug}", ref, False, files, sha, coverage, locks)
     except RepoIngestionError:
         raise
     except httpx.HTTPError as exc:

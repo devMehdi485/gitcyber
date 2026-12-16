@@ -77,6 +77,9 @@ class DependencyItem(BaseModel):
     edit_distance: Optional[int] = None
     reasons: list[str] = Field(default_factory=list)
     registry_verified: Optional[bool] = None
+    version: Optional[str] = None  # exact version installed: pinned, or read from a lockfile
+    direct: bool = True  # False: only pulled in through a lockfile (transitive dependency)
+    vulnerabilities: list[str] = Field(default_factory=list)  # OSV advisory ids affecting it
 
 
 class SandboxEvent(BaseModel):

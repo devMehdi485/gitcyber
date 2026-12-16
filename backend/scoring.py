@@ -26,7 +26,12 @@ def compute_score(
     sev_weights_sem = {"critical": 22, "high": 12, "medium": 5, "low": 2, "info": 0}
 
     static_low_pen = 0
+    vuln_pen = 0
     for f in findings:
+        if f.layer == "dependency" and "known-vulnerability" in f.indicators:
+            # A vulnerable version is a maintenance problem, not malice: it lowers the score a
+            # little, never enough on its own to make a repository look hostile.
+            vuln_pen += {"critical": 4, "high": 2}.get(f.severity, 0)
         if f.layer == "static_ast":
             if f.severity == "low":
                 static_low_pen += sev_weights_static["low"]
@@ -43,6 +48,7 @@ def compute_score(
             dep_pen += 18
         elif d.risk == "warning":
             dep_pen += 6
+    dep_pen += min(10, vuln_pen)
 
     by_severity = {"critical": 20, "high": 12, "medium": 4, "low": 1, "info": 0}
     for ev in sandbox_events:

@@ -11,7 +11,7 @@ GitCyber est une plateforme web zéro-installation qui audite automatiquement un
 À partir d'une URL GitHub (`https://github.com/owner/repo`) ou d'un raccourci direct façon GitDiagram (`/<owner>/<repo>`), GitCyber enchaîne un pipeline en 7 étapes :
 1. Ingestion de l'arborescence complète du dépôt (API GitHub REST/Trees ou scénarios démo intégrés).
 2. Analyse statique AST Python récursive (décodage Base64/Hex/ROT13, suivi d'alias, graphe d'imports) + arbre syntaxique JS/TS (Tree-sitter : noms de modules et de méthodes reconstitués, `eval` indirect, charges `atob`/`Buffer.from`), Shell, `Makefile`, `Dockerfile`, `package.json` et workflows CI.
-3. Audit supply-chain des manifests (`requirements*.txt`, `pyproject.toml`, `package.json`) pour détecter le typosquatting et les sources URL non vérifiées.
+3. Audit supply-chain des manifests et lockfiles (npm, Yarn, pnpm, Bun, Poetry, uv, PDM, Pipenv) : typosquatting contre les ~43 000 paquets PyPI/npm les plus utilisés, sources URL non vérifiées et, en direct, vulnérabilités connues et paquets malveillants (OSV.dev), âge et scripts d'installation (registres).
 4. Audit sémantique des instructions d'agents IA (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `README.md`, `mcp.json`, `.claude/settings.json`) et des textes qui tentent de manipuler les auditeurs IA.
 5. **Revue IA** (optionnelle) : un agent LLM relit les fichiers les plus risqués, décode les charges que les règles n'ont pas su lire et désigne des fichiers supplémentaires à détoner. Il ne peut qu'ajouter des alertes, chacune prouvée par un extrait vérifié dans le fichier.
 6. Détonation contrôlée (Python, scripts npm `preinstall`/`postinstall`, `Makefile`, Shell, JavaScript) dans une **Canary Sandbox** Docker contenant de faux secrets appâts (`.env`, `~/.ssh/id_rsa`, `~/.aws/credentials`, `CANARY_AWS_KEY`) : le noyau bloque réseau, écriture et escalade ; une trace `strace` enregistre ce que le code fait réellement, même s'il contourne l'instrumentation ; des hooks Python attribuent chaque action à `fichier:ligne`.
@@ -47,7 +47,10 @@ silicon valy buildathon/
 │   │   ├── py_ast.py                      # Couche 1 : arbre syntaxique Python, pliage des valeurs, décodeurs enchaînés
 │   │   ├── js_ast.py                      # Couche 1 : arbre syntaxique JS/TS (Tree-sitter), pliage des chaînes
 │   │   ├── remote_install.py              # `curl … | sh` : installeurs officiels reconnus sur l'URL téléchargée
-│   │   ├── dependency_audit.py            # Couche 1B : Parseurs PyPI/npm, Damerau-Levenshtein & check registre optionnel
+│   │   ├── dependency_audit.py            # Couche 1B : manifests, lockfiles, typosquatting, OSV & registres en direct
+│   │   ├── typosquat.py                   # Typosquatting : distance 1-2, sosies, affixes, contre les catalogues de backend/data
+│   │   ├── lockfiles.py                   # Lecture des lockfiles npm/Yarn/pnpm/Bun/Poetry/uv/PDM/Pipenv
+│   │   ├── osv.py                         # Client OSV.dev (requêtes groupées, gravité CVSS v3, versions corrigées)
 │   │   ├── semantic_agent.py              # Couche 3 : Audit SKILL.md, AGENTS.md, mcp.json, settings.json + manipulation d'auditeurs IA
 │   │   └── ai_reviewer.py                 # Couche 5 : agent IA de revue (outils en lecture seule, preuves vérifiées)
 │   └── sandbox/
@@ -68,6 +71,7 @@ silicon valy buildathon/
     ├── test_api_security.py               # Limites de scans, déconnexion, CORS, en-têtes, erreurs, scans partiels
     ├── test_github_ingestor.py            # Ingestion face à une API GitHub simulée et piégée
     ├── test_dependency_audit.py           # Tests typosquatting & URLs non vérifiées
+    ├── test_supply_chain.py               # Typosquats réels, lockfiles, OSV et registres simulés
     ├── test_false_positives.py            # Non-régression sur faux positifs issus de dépôts GitHub réels
     ├── test_graph_and_scoring.py          # Tests graphe Mermaid, scoring et badge SVG
     ├── test_kernel_trace.py               # Tests unitaires de l'analyse strace (flux, inondation, évasion)
@@ -125,9 +129,13 @@ Lors d'un appel à `run_scan(ScanRequest)`, le pipeline exécute 7 étapes séqu
      Un domaine officiel cité dans un commentaire, dans un nom d'hôte plus long, dans l'identifiant (`astral.sh@evil.tld`) ou à côté d'une seconde URL n'excuse donc rien. Les règles lisent le code sans son commentaire (en suivant les guillemets du shell, `$'…'` compris), et une ligne `echo …` n'est ignorée que si elle n'enchaîne aucune commande.
 
 3. **Couche 1B — Audit Supply-Chain (`analyzers/dependency_audit.py`)**
-   - Parse `requirements*.txt`, `pyproject.toml` (via `tomlkit`) et `package.json`.
-   - Détecte les sources directes non sécurisées (`http://`, `git+http://`, `.tar.gz`, `.whl`) et le typosquatting par distance de Damerau-Levenshtein (`<= 1`) ou préfixes d'usurpation contre des catalogues statiques (`TOP_PYPI_PACKAGES`, `TOP_NPM_PACKAGES`).
-   - Optionnellement (`enable_live_registry=True`), vérifie l'existence HTTP 200/404 sur `pypi.org` et `registry.npmjs.org`.
+   - Parse `requirements*.txt`, `pyproject.toml` (via `tomlkit`), `package.json` et les lockfiles (`analyzers/lockfiles.py` : `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lock`, `poetry.lock`, `uv.lock`, `pdm.lock`, `Pipfile.lock`). Les lockfiles donnent les versions exactes et les dépendances transitives ; une dépendance transitive n'apparaît que si elle est risquée ou vulnérable.
+   - Détecte les sources directes non sécurisées (`http://`, `git+http://`, `.tar.gz`, `.whl`).
+   - Typosquatting (`analyzers/typosquat.py`) contre les 20 000 projets PyPI les plus téléchargés le mois précédent (jeu public ClickHouse `pypi_downloads_per_month`) et les ~23 000 paquets de `npm-high-impact` (MIT, licence dans `backend/data/`). Index par suppressions symétriques, distance de Damerau-Levenshtein 1 et 2, sosies (`0/o`, `1/l`, `I/l`, `5/s`, `rn/m`, `vv/w`), préfixes et suffixes (`python-`, `-js`…). La gravité dépend du type de modification, d'après la fréquence mesurée dans les noms malveillants d'OpenSSF et dans la longue traîne légitime (`STATUS.md` §2.D). Régénérer : `python scripts/build_package_catalog.py` ; mesurer : `python scripts/eval_typosquat.py`.
+   - Optionnellement (`enable_live_registry=True`, 25 s au plus) :
+     - OSV.dev (`analyzers/osv.py`) : vulnérabilités des versions exactes (avec CVE, gravité, versions corrigées) et paquets signalés malveillants (`MAL-`). Sans version exacte, seuls les avis `MAL-` comptent, et un avis visant seulement quelques versions d'un vrai paquet (version piratée) est noté sans condamner le paquet.
+     - Registres (`pypi.org`, `registry.npmjs.org`) pour les 30 paquets hors catalogue les plus suspects : un nom absent (404) est ouvert à la confusion de dépendances (`critical`) ; un paquet de moins de 30 jours est signalé, et confirme un typosquat ; un projet publié depuis plus d'un an avec au moins 5 versions lève un typosquat ; scripts `preinstall`/`install`/`postinstall` npm, versions retirées ou dépréciées.
+     - Une vulnérabilité connue baisse un peu le score (4 par `critical`, 2 par `high`, 10 au plus) : c'est de la maintenance, pas de la malveillance.
 
 4. **Couche 3 — Audit sémantique d'agents (`analyzers/semantic_agent.py`)**
    - Analyse `SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `README.md`, `.cursorrules`, `mcp.json`, `.mcp.json` et `.claude/settings.json`.

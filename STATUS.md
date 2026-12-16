@@ -21,9 +21,9 @@ Ce document décrit **factuellement** où en est le code aujourd'hui, ce qui a �
   - JS/TS : arbre syntaxique Tree-sitter (`backend/analyzers/js_ast.py`), repli sur les expressions régulières si Tree-sitter manque.
   - `package.json`, Shell, `Makefile`, `Dockerfile`, `.github/workflows/*.yml` : détection par expressions régulières ligne par ligne et parsing JSON des `scripts` npm.
 - **Couche 1B — Dépendances (`backend/analyzers/dependency_audit.py`)** :
-  - Parse `requirements*.txt`, `pyproject.toml`, `package.json`.
-  - Détecte URLs `http://` / `git+http://` et typosquatting par distance de Damerau-Levenshtein `<= 1` sur deux `set` codés en dur (`TOP_PYPI_PACKAGES`, `TOP_NPM_PACKAGES`).
-  - Option `enable_live_registry` vérifiant uniquement si PyPI/npm répond HTTP `200` ou `404`.
+  - Parse `requirements*.txt`, `pyproject.toml`, `package.json` et les fichiers de verrouillage (`package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock` v1/berry, `pnpm-lock.yaml` v5/v6/v9, `bun.lock`, `poetry.lock`, `uv.lock`, `pdm.lock`, `Pipfile.lock` ; `backend/analyzers/lockfiles.py`). Les lockfiles sont lus à part (≤ 6 fichiers de ≤ 4 Mo, budget propre) et ne servent qu'à cet audit : versions exactes des dépendances directes, dépendances transitives.
+  - Typosquatting (`backend/analyzers/typosquat.py`) contre les 20 000 projets PyPI les plus téléchargés et les ~23 000 paquets npm les plus utilisés (`backend/data/`, régénérés par `scripts/build_package_catalog.py`) : distance 1 et 2, sosies (`0/o`, `1/l`, `I/l`, `5/s`, `rn/m`, `vv/w`), préfixes et suffixes d'usurpation (`python-`, `-js`…). Gravité selon le type de modification, mesurée (voir §2.D).
+  - Option `enable_live_registry` : OSV.dev (`backend/analyzers/osv.py`) pour les vulnérabilités connues des versions exactes et les paquets signalés malveillants (`MAL-`, OpenSSF), et le registre pour les paquets hors catalogue (existence, âge, nombre de versions, scripts d'installation npm, versions retirées ou dépréciées).
 - **Couche 3 — Audit sémantique (`backend/analyzers/semantic_agent.py`)** :
   - Règles regex/JSON sur `SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `README.md`, `.cursorrules`, `mcp.json`, `.mcp.json`, `.claude/settings.json`.
   - Détecteur déterministe, sur tous les fichiers, des textes adressés aux auditeurs IA pour influencer l'audit (`find_auditor_manipulation`).
@@ -49,13 +49,14 @@ Ce document décrit **factuellement** où en est le code aujourd'hui, ce qui a �
 ## 2. Vérifications réellement exécutées à ce stade
 
 ### A. Suite `pytest` (`python -m pytest -v`)
-**Résultat observé après la dernière modification :** `604 passed` (Python 3.13.1, Windows, Docker disponible ; la durée varie de 150 à 250 s selon la charge de Docker Desktop). Sans Docker (client absent du `PATH`) : `563 passed, 41 skipped`.
+**Résultat observé après la dernière modification :** `639 passed` (Python 3.13.1, Windows, Docker disponible ; la durée varie de 150 à 300 s selon la charge de Docker Desktop). Sans Docker (client absent du `PATH`) : `598 passed, 41 skipped`.
 
 | Fichier de test | Nb de tests | Ce qui est testé |
 |---|---:|---|
 | `tests/test_api.py` | 3 | `GET /api/health`, `GET /api/demos`, `POST /api/scan` sur les 4 démos, stream SSE sur 1 démo, badge SVG, HTML `/` et `/demo/trojan-base64-exfil` via `TestClient`. |
 | `tests/test_api_security.py` | 11 | Limites par client et globales (`429`/`503`, `Retry-After`), fenêtre de débit, **déconnexion qui ne libère pas la place** tant que le scan tourne, refus aussi sur le flux SSE, entrées invalides (`422`/`400`), erreurs internes non divulguées, CORS fermé, CSP sans `unsafe-inline` pour les scripts, CSP des badges, cache borné, scan partiel signalé (résumé, `coverage`, badge), page limitée aux scripts figés avec SRI. |
-| `tests/test_github_ingestor.py` | 29 | API GitHub simulée (`httpx.MockTransport`) : identifiants piégés (`..`, `?`, `#`, `%2F`, hôte voisin) refusés avant toute URL ; dépôt privé ou de visibilité inconnue refusé ; lecture au SHA épinglé, `#` encodé ; chemins `../`, absolus, `\`, `//`, contrôle écartés et comptés ; taille imposée sur les octets reçus, fichiers binaires rejetés ; arbre tronqué et limite `max_files` reportés ; JSON illisible ou inattendu, SHA forgé, branche par défaut piégée, `full_name` invalide, `403` de quota, `429`, `404`, `422`, `500` → erreurs propres. |
+| `tests/test_github_ingestor.py` | 30 | API GitHub simulée (`httpx.MockTransport`) : identifiants piégés (`..`, `?`, `#`, `%2F`, hôte voisin) refusés avant toute URL ; dépôt privé ou de visibilité inconnue refusé ; lecture au SHA épinglé, `#` encodé ; chemins `../`, absolus, `\`, `//`, contrôle écartés et comptés ; taille imposée sur les octets reçus, fichiers binaires rejetés ; arbre tronqué et limite `max_files` reportés ; JSON illisible ou inattendu, SHA forgé, branche par défaut piégée, `full_name` invalide, `403` de quota, `429`, `404`, `422`, `500` → erreurs propres. |
+| `tests/test_supply_chain.py` | 34 | Typosquats historiques notés selon le type de modification (`reqeusts`, `urlib3`, `jeIlyfish`, `c0lorama`, `rnatplotlib`, `mongose`, `crossenv`…), noms populaires ou sans rapport non signalés (même scope npm, chiffre final retiré, noms courts) ; catalogues embarqués et coût ; versions exactes lues dans 10 formats de lockfile, fichiers cassés sans erreur ; dépendances transitives signalées seulement si risquées ; OSV et registres simulés (`httpx.MockTransport`) : version vulnérable avec CVE et version corrigée (pas de hash git), paquet factice signalé `MAL-` condamné, version piratée d'un vrai paquet seulement notée sur une plage, typosquat confirmé par un âge de 3 jours ou levé par des années de publications, nom absent du registre (confusion de dépendances), script `postinstall` d'un paquet neuf, réponses hostiles, panne d'OSV signalée ; pénalité de score plafonnée. |
 | `tests/test_dependency_audit.py` | 1 | Détection de 4 typosquats synthétiques (`reqeusts`, `colourama`, `numppy`, `axois`) et 1 URL `git+http://` (`enable_live_registry=False`). |
 | `tests/test_false_positives.py` | 6 | Non-régression sur 5 extraits synthétiques inspirés des faux positifs trouvés sur les repos trending (Figma `.env`, badge `shields.io` + `.claude/settings.json`, `process.env` JS + commentaire `eval` + `sha256sum`, `numba`/`httpx2`/`qs`/`cypress`, `os.getenv("OPENAI_API_KEY")` + `platform.win32_ver()`, ce dernier détoné sur les backends `local` et `docker`). |
 | `tests/test_graph_and_scoring.py` | 2 | Sanitization de caractères spéciaux Mermaid dans un cas unitaire, calcul de score propre vs menace, rendu SVG badge. |
@@ -113,6 +114,23 @@ Un échantillon de 10 dépôts publics (jusqu'à 50 fichiers par dépôt, soit 4
 | `KeygraphHQ/shannon` | 20 (`CRITICAL THREAT`) | 100 (`SAFE`) | 0 alerte non-info |
 | `openai/openai-cookbook` | 37 (`SUSPICIOUS`) | 100 (`SAFE`) | 0 alerte non-info |
 
+### D. Supply chain : mesures sur de vrais noms de paquets
+
+Script : `scripts/eval_typosquat.py`. Corpus : la longue traîne légitime (rangs 10 000 à 20 000 de PyPI, 15 000 à 23 000 de npm, comparés au catalogue coupé avant eux), les dépendances déclarées des paquets installés sur la machine, et les noms de paquets malveillants publiés par OpenSSF (`ossf/malicious-packages`, 12 158 PyPI, 95 857 npm).
+
+| Corpus | Ancien détecteur (130 noms, distance 1, tout `critical`) | Nouveau : `critical` | `high` | `medium` |
+|---|---:|---:|---:|---:|
+| PyPI légitime (10 000) | 29 (0,29 %) | 14 (0,14 %) | 73 | 157 |
+| npm légitime (8 003) | 14 (0,17 %) | 4 (0,05 %) | 20 | 39 |
+| Dépendances installées (PyPI / npm) | — | 0 / 0 | 2 / 2 | 0 / 12 |
+| PyPI malveillant (12 158) | 424 (3,5 %) | 666 | 143 | 174 |
+| npm malveillant (95 857) | 215 (0,2 %) | 157 | 146 | 78 |
+
+- La gravité suit les données : une lettre doublée ou inversée apparaît 231 et 215 fois dans les noms malveillants contre 1 fois chacune dans la longue traîne légitime (`critical`) ; un séparateur ajouté ou un chiffre final retiré n'apparaissent jamais dans les noms malveillants (ignorés) ; une lettre substituée dans un nom court est aussi fréquente des deux côtés (`medium`). Le reste des noms malveillants (la majorité) ne ressemble à aucun paquet populaire (noms inventés, confusion de dépendances) : c'est OSV (`MAL-`) et le registre qui les attrapent, pas la distance d'édition.
+- 94 lockfiles réels de la machine (2 301 paquets npm distincts) : 0 alerte.
+- Coût : chargement d'un catalogue 0,8 à 1,1 s (une fois par processus), puis 0,3 à 2,6 ms par nom inconnu, ~0,5 ms par paquet de lockfile.
+- En direct (OSV + registres), sur de vrais dépôts : `OWASP/NodeGoat` (lockfile, 36 directes, 129 transitives signalées, 40 paquets vulnérables dont 8 `critical`, ~10 s), `we45/Vulnerable-Flask-App` (14 paquets vulnérables, dont `PyJWT 1.5.2`, 20 avis), `fastapi/full-stack-fastapi-template` (`bun.lock` + `uv.lock`, 68/68 versions exactes, 14 paquets vulnérables), `pallets/flask` (versions de développement du `uv.lock`), `psf/requests` (0). Correction issue de la mesure : `react-hook-form` et des paquets `@tanstack/*` ont un avis `MAL-` qui ne vise qu'une version piratée ; sans version exacte, l'audit le note (`low`) au lieu de condamner le paquet.
+
 ---
 
 ## 3. Limites critiques, failles de sécurité et faiblesses des tests
@@ -156,9 +174,11 @@ Défauts trouvés et corrigés pendant ce travail : les orphelins d'une fork bom
    - Shell : toujours des regex ligne par ligne (`_scan_shell_or_build`), mais lues sans le commentaire de la ligne. Une commande coupée sur plusieurs lignes par `\` n'est pas recollée. Les règles `curl … \| sh`, `base64 -d … \| sh` et « outil puis fichier secret » reprenaient leur recherche à chaque `curl` d'une ligne : 16 à 55 s pour une ligne de 150 Ko ; elles cherchent maintenant en une passe (même réponse, temps linéaire).
    - *Domaines officiels : traité* (`remote_install.py`). Le texte de la ligne n'excuse plus rien : il faut que chaque `curl`/`wget` télécharge en `https://` depuis l'hôte exact d'un installeur officiel, avec des options sûres et sans expansion du shell (39 contournements testés). Mesuré sur 149 vrais scripts, `Makefile`, `Dockerfile` et workflows présents sur la machine : alertes identiques avant et après. Limite : une configuration de curl écrite de façon détournée dans une autre étape (nom de variable assemblé, fichier copié) n'est pas vue.
 3. **Supply-Chain (`dependency_audit.py`)** :
-   - Catalogues `TOP_PYPI_PACKAGES` et `TOP_NPM_PACKAGES` statiques et très incomplets (~120–140 packages chacun).
-   - Seuil à distance de Damerau-Levenshtein `<= 1` : ne détecte pas les attaques à distance `2` (ex. `reqeustss`, `colorama-py`), ni les attaques par homoglyphes, ni la confusion de dépendances (dependency confusion interne/privée).
-   - `enable_live_registry` vérifie seulement `status_code == 404` vs `200`, sans inspecter la date de publication, le nombre de téléchargements, les mainteneurs, les `setup.py` de wheels/sdists, ni une base de vulnérabilités (OSV.dev / GHSA).
+   - *Catalogue, distance 2, sosies, OSV, âge et scripts d'installation : traités* (voir §1 et §2.D).
+   - La distance d'édition ne voit pas un nom inventé (`discord-token-helper`) : seuls OSV (`MAL-`, après signalement) et l'âge du paquet (en direct) le rattrapent. Sans l'option en direct, aucun de ces contrôles ne tourne.
+   - La confusion de dépendances n'est vue que si le nom n'existe pas encore sur le registre public ; un registre privé déclaré (`--index-url`, `.npmrc`) n'est pas lu.
+   - Les contrôles de registre portent sur les 30 paquets hors catalogue les plus suspects ; le contenu des archives (`setup.py`, scripts réels des wheels/sdists) n'est jamais téléchargé ni lu ; les mainteneurs et le nombre de téléchargements ne sont pas consultés.
+   - Une plage de versions sans lockfile n'est confrontée qu'aux avis `MAL-` ; les vulnérabilités ne sont cherchées que pour des versions exactes. Les catalogues vieillissent : à régénérer de temps en temps.
 4. **Audit sémantique des agents IA (`semantic_agent.py`)** :
    - Moteur déterministe fondé sur des regex : l'anglais pour les overrides (`ignore previous instructions`, `system override`…), six langues pour l'envoi et la dissimulation. Toujours contournable par des synonymes ou des formulations que les règles ne connaissent pas.
    - *Complété, pas remplacé, par la revue IA (couche 5)* : les règles restent toutes actives ; l'audit IA des fichiers d'agents lit les autres langues et chaque alerte est vérifiée contre le fichier. Mesuré sur le corpus adversarial (§2.B bis), sur un seul modèle. Un modèle manipulé peut toujours rester muet : le dépôt retombe alors sur les couches déterministes, qui ont désormais leurs propres règles françaises contre la manipulation des auditeurs.
@@ -176,7 +196,7 @@ Les **604 tests actuels passent**. Ceux de la sandbox sont désormais adversaria
    - *Ingestion et API : traité* (`tests/test_github_ingestor.py`, `tests/test_api_security.py`). Reste : aucun test automatisé du DOM (Playwright) ; l'absence d'exécution de contenu piégé dans l'interface a été vérifiée une fois à la main dans un navigateur (rapport forgé injecté dans `renderReport`).
 3. **Absence de corpus réaliste indépendant** :
    - Le benchmark sur les 10 dépôts trending n'a vérifié que les faux positifs (taux de faux positifs), **pas** la sensibilité sur de vrais malwares open-source neutralisés (taux de faux négatifs / rappel).
-   - Aucun test réel pour `enable_live_registry=True` (mock PyPI/npm), ni pour le frontend JS (Playwright / tests DOM / XSS sur des noms de fichiers ou payloads piégés).
+   - `enable_live_registry=True` : *traité* avec OSV et registres simulés (`tests/test_supply_chain.py`). Aucun test pour le frontend JS (Playwright / tests DOM / XSS sur des noms de fichiers ou payloads piégés).
 4. **Limites de couverture de code** :
    - Des dépôts dépassant `max_files=80` ne sont inspectés que partiellement ; *ce n'est plus silencieux* : `coverage` et la mention « PARTIAL SCAN » le signalent, mais le score ne tient pas compte des fichiers non lus.
    - Le scoring actuel (`scoring.py`) additionne des pénalités fixes qui peuvent produire `SAFE` même si un fichier contient un appel critique isolé dans une catégorie particulière, ou à l'inverse exiger un ajustement calibré sur un vrai dataset étiqueté.
@@ -185,6 +205,6 @@ Les **604 tests actuels passent**. Ceux de la sandbox sont désormais adversaria
 
 ## 4. État opérationnel & hygiène du workspace
 
-- `python -m pytest -v` passe à `604/604` avec Docker (`563 passed, 41 skipped` sans Docker). L'image `gitcyber-sandbox:<hash>` est construite au premier démarrage (~1 min).
+- `python -m pytest -v` passe à `639/639` avec Docker (`598 passed, 41 skipped` sans Docker). L'image `gitcyber-sandbox:<hash>` est construite au premier démarrage (~1 min).
 - Un serveur Uvicorn local a été lancé pendant la session précédente sur `127.0.0.1:8000` (à arrêter/relancer selon votre environnement).
 - Les données cachées des 10 dépôts trending utilisés pour mesurer les faux positifs ont été enregistrées hors du code source dans le dossier scratch de la session (`C:\Users\Yassine\.gemini\antigravity\brain\28c9a0d7-093c-4366-9d4f-68b9d5fa1e5f\scratch\trending_repos.json`) et ne polluent pas le dépôt projet.
