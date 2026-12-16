@@ -14,7 +14,7 @@ from typing import Literal, Optional
 
 from backend.models import Finding, RepoFile, SandboxEvent
 from backend.sandbox.canary import generate_canary_material, seed_canary_environment
-from backend.sandbox.docker_backend import docker_available, run_in_docker
+from backend.sandbox.docker_backend import docker_available, requested_runtime, run_in_docker, runtime_available
 from backend.sandbox.kernel_trace import merge_with_hooks
 from backend.sandbox.sitecustomize_template import (
     NODE_PRELOAD_SOURCE,
@@ -334,9 +334,10 @@ def resolve_backend(trusted: bool = False) -> SandboxBackend:
     mode = os.environ.get("GITCYBER_SANDBOX", "auto").strip().lower()
     if mode == "local":
         return "local"
+    runtime = requested_runtime()
     if docker_available():
-        return "docker"
-    if mode == "auto" and trusted:
+        return "docker" if not runtime or runtime_available(runtime) else "unavailable"
+    if mode == "auto" and trusted and not runtime:
         return "local"
     return "unavailable"
 
@@ -558,6 +559,12 @@ def detonate_repository(
     backend = backend or resolve_backend(trusted=False)
 
     if backend == "unavailable":
+        if requested_runtime():
+            return [], [_sandbox_notice(
+                "runtime", "Docker Runtime Unavailable",
+                f"Cannot verify runtime '{requested_runtime()}' on the selected Linux daemon. "
+                "No other runtime or local execution was used.", "medium",
+            )], []
         return [], [
             _sandbox_notice(
                 "skipped",
@@ -647,19 +654,35 @@ def detonate_repository(
     if result.get("variant_error"):
         findings.append(_sandbox_notice("variants", "Sandbox Variants Incomplete", result["variant_error"], "medium"))
     omitted = sum(t.get("capture_omitted", 0) for t in all_targets)
+    if result.get("capture_unavailable"):
+        findings.append(_sandbox_notice(
+            "no-capture", "Network Capture Unavailable",
+            "runsc refused local redirection. The container kept --network none and Python network blocking.",
+            "medium",
+        ))
     if result.get("capture_error") or omitted:
         findings.append(_sandbox_notice(
             "capture", "Network Capture Incomplete",
             f"Decoy stopped or exceeded its per-target quota ({omitted} skipped).", "medium",
         ))
+    runtime = requested_runtime() or "daemon default"
     if not trace_on or result.get("variant_trace_mode") == "off":
         findings.append(
             _sandbox_notice(
                 "no-trace",
                 "Kernel Trace Unavailable",
-                "strace could not run in the sandbox container, so only the in-process Python hooks "
-                "recorded evidence and non-Python targets left no trace. Isolation was unaffected.",
+                f"strace did not produce a usable trace in at least one pass (runtime {runtime}). "
+                "Evidence may be incomplete, especially for native processes. Isolation is unchanged.",
                 severity="medium",
             )
         )
+    elif any(t.get("trace_incomplete") or t.get("trace_parse_errors") for t in all_targets):
+        findings.append(_sandbox_notice(
+            "partial-trace", "Kernel Trace Degraded",
+            f"strace missed a launch or produced unreadable events (runtime {runtime}).", "medium",
+        ))
+    elif runtime == "runsc" and "ptrace" in (result.get("trace_mode"), result.get("variant_trace_mode")):
+        findings.append(_sandbox_notice(
+            "ptrace", "Kernel Trace Using ptrace", "runsc uses strace without the seccomp filter. Tracing may be slower.",
+        ))
     return events, findings, executed

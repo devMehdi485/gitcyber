@@ -110,6 +110,26 @@ def docker_available() -> bool:
     return ok
 
 
+def requested_runtime() -> str:
+    return os.environ.get("GITCYBER_DOCKER_RUNTIME", "").strip()
+
+
+def runtime_available(runtime: str) -> bool:
+    """Query the selected daemon, including remote daemons. A local binary is insufficient."""
+    if not runtime:
+        return docker_available()
+    docker = _docker_bin()
+    if not docker:
+        return False
+    try:
+        probe = subprocess.run([docker, "info", "--format", "{{json .Runtimes}}"],
+                               capture_output=True, timeout=10)
+        names = json.loads(probe.stdout)
+        return probe.returncode == 0 and isinstance(names, dict) and runtime in names
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def ensure_image(image: Optional[str] = None, build_timeout: float = 900.0) -> None:
     """Make sure the sandbox image exists locally: build the managed one, pull an override."""
     docker = _docker_bin()
@@ -146,17 +166,21 @@ def ensure_image(image: Optional[str] = None, build_timeout: float = 900.0) -> N
 def sandbox_posture() -> dict:
     """What a scan of an untrusted repository would run on, for operators to check."""
     policy = os.environ.get("GITCYBER_SANDBOX", "auto").strip().lower() or "auto"
-    runtime = os.environ.get("GITCYBER_DOCKER_RUNTIME", "").strip() or "runc (default)"
+    runtime = requested_runtime()
+    available = docker_available()
+    ready = available and (not runtime or runtime_available(runtime))
     docker_host = os.environ.get("DOCKER_HOST", "").strip() or os.environ.get("DOCKER_CONTEXT", "").strip()
     return {
         "policy": policy,
-        "docker_available": docker_available(),
+        "docker_available": available,
+        "runtime_available": ready,
         "image": sandbox_image(),
         "image_ready": sandbox_image() in _IMAGE_READY,
-        "runtime": runtime,
+        "runtime": runtime or "daemon default",
         "docker_host": docker_host or "local daemon",
         "untrusted_execution": (
-            "docker" if policy != "local" else "host hooks only (development, not isolated)"
+            "host hooks only (development, not isolated)" if policy == "local"
+            else ("docker" if ready else "unavailable")
         ),
     }
 
@@ -164,7 +188,7 @@ def sandbox_posture() -> dict:
 def prewarm() -> None:
     """Best effort: build/pull the sandbox image ahead of the first scan."""
     try:
-        if docker_available():
+        if docker_available() and runtime_available(requested_runtime()):
             ensure_image()
     except Exception:
         pass
@@ -319,11 +343,14 @@ def _probe_strace(dropper):
     if not shutil.which("strace") or not dropper:
         return None
     for extra in (["--seccomp-bpf"], []):
-        cmd = ["strace", "-f", "-qq"] + extra + ["-e", "trace=execve", "-o", "/dev/null"] + dropper + ["/bin/true"]
+        cmd = ["strace", "-f", "-qq"] + extra + ["-e", "trace=" + TRACE_SET] + dropper + ["/bin/cat", "/etc/hostname"]
         try:
             r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, timeout=15)
-            if r.returncode == 0:
+                               stderr=subprocess.PIPE, timeout=4)
+            # A runtime can accept the invocation yet yield no usable syscall trace.
+            # Immediately after setuid, execve paths can be opaque pointers. Check
+            # that a syscall *from the unprivileged program* is decoded instead.
+            if r.returncode == 0 and b'openat(AT_FDCWD, "/etc/hostname"' in r.stderr:
                 return extra
         except (OSError, subprocess.SubprocessError):
             pass
@@ -435,7 +462,8 @@ def main():
         for line in status:
             if line.startswith(("CapEff:", "CapPrm:", "CapBnd:")) and int(line.split()[1], 16) & ((1 << 12) | (1 << 8)):
                 raise RuntimeError("network setup capabilities still present")
-    channel, service = _start_sinkhole(b.pop("sinkhole_src"), b["canary_tokens"])
+    if b["capture"]:
+        channel, service = _start_sinkhole(b.pop("sinkhole_src"), b["canary_tokens"])
     nonce = b.pop("nonce")
     timeout = float(b.get("timeout_per_file", 4.0))
     instrument = bool(b.get("instrument", True))
@@ -454,7 +482,7 @@ def main():
             "hook_dir": HOOKS,
             "temp_dir": TMP,
             "events_log": None,
-            "sinkhole": True,
+            "sinkhole": b["capture"],
             "canary_paths": b["canary_paths"],
             "canary_tokens": b["canary_tokens"],
         }, fh)
@@ -582,6 +610,7 @@ def main():
             "kernel_events": list(parser.events),
             "kernel_omitted": parser.omitted,
             "trace_parse_errors": stats.get("parse_errors", 0),
+            "trace_incomplete": trace_flags is not None and not parser.saw_exec,
         }
 
     def run_safely(idx, t):
@@ -626,11 +655,12 @@ def main():
 
     capture_error = False
     try:
-        rows = _collect_sinkhole(channel, service)
-        for r in results:
-            row = rows[r["uid"] - BASE_UID]
-            r["captures"] = row["events"]
-            r["capture_omitted"] = row["omitted"]
+        if b["capture"]:
+            rows = _collect_sinkhole(channel, service)
+            for r in results:
+                row = rows[r["uid"] - BASE_UID]
+                r["captures"] = row["events"]
+                r["capture_omitted"] = row["omitted"]
     except (OSError, ValueError, subprocess.SubprocessError):
         capture_error = True
     out = json.dumps({"capture_error": capture_error, "trace_mode": trace_mode, "schedule": schedule, "replayed": replayed,
@@ -666,26 +696,24 @@ def _network_setup() -> str:
         for proto in ("meta l4proto tcp", "udp dport 53"):
             rules.append(f"add rule inet decoy divert {owner} {proto} redirect to :{PORT + slot}")
     return """set -eu
-ip route add local default dev lo src 127.0.0.1
+ip route add local default dev lo src 127.0.0.1 || exit 86
 if ip -6 addr replace ::1/128 dev lo 2>/dev/null && ip -6 route add local default dev lo src ::1 2>/dev/null; then
     export DECOY_V6=1
 fi
-nft -f - <<'RULES'
+nft -f - <<'RULES' || exit 86
 """ + "\n".join(rules) + """
 RULES
 exec setpriv --bounding-set=-net_admin,-setpcap -- /usr/bin/tini -- "$@"
 """
 
 
-def build_docker_command(container_name: str, image: str, *, variants: bool = False) -> list[str]:
+def build_docker_command(container_name: str, image: str, *, variants: bool = False, capture: bool = True) -> list[str]:
     root = "/home" if variants else CONTAINER_ROOT
     host = ("runner-" if variants else "dev-") + secrets.token_hex(4)
     docker = _docker_bin() or "docker"
     cmd = [
         docker, "run", "--rm", "-i",
         "--name", container_name,
-        "--cap-add", "NET_ADMIN",
-        "--cap-add", "SETPCAP",
         "--network", "none",
         "--dns", "127.0.0.1",
         "--read-only",
@@ -707,11 +735,16 @@ def build_docker_command(container_name: str, image: str, *, variants: bool = Fa
         "--hostname", host,
         "--label", "gitcyber.sandbox=1",
     ]
-    runtime = os.environ.get("GITCYBER_DOCKER_RUNTIME", "").strip()
+    runtime = requested_runtime()
     if runtime:
         # e.g. "runsc" for gVisor: a user-space kernel between the container and the host.
         cmd += ["--runtime", runtime]
-    cmd += [image, "/bin/sh", "-ec", _network_setup(), "setup", "python", "-I", "-S", "-c", _LOADER]
+    if capture:
+        cmd += ["--cap-add", "NET_ADMIN", "--cap-add", "SETPCAP",
+                image, "/bin/sh", "-ec", _network_setup(), "setup"]
+    else:
+        cmd += ["--init", image]
+    cmd += ["python", "-I", "-S", "-c", _LOADER]
     return cmd
 
 
@@ -764,17 +797,31 @@ def run_in_docker(
     Returns (result, error). `result` has `trace_mode` and one entry per executed target
     with its raw hook event lines and filtered strace lines keyed by pid.
     """
+    runtime = requested_runtime()
+    if runtime and not runtime_available(runtime):
+        return None, f"Docker runtime '{runtime}' is not advertised by this daemon. No fallback was attempted."
     image = sandbox_image()
-    ensure_image(image)
+    try:
+        ensure_image(image)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        return None, f"Sandbox image unavailable ({type(exc).__name__})."
 
-    result, error = _run_container(image, plan, repo_files, canary, hook_files, timeout_per_file, instrument)
-    if error or not variants or not instrument:
+    args = (image, plan, repo_files, canary, hook_files, timeout_per_file, instrument)
+    result, error = _run_container(*args)
+    # Only the trusted network setup can exit 86 before the loader reads stdin.
+    # Retry in a fresh network-less namespace, keeping the requested runtime.
+    if runtime == "runsc" and error == "network setup failed":
+        result, error = _run_container(*args, capture=False)
+        if result is not None:
+            result["capture_unavailable"] = True
+    if error or result is None or not variants or not instrument:
         return result, error
 
     # Rebuild the workspace from the snapshot. A baseline target may have modified
     # files or filled its tmpfs. Reserve two seconds for cleanup of this second run.
     extra, reason = _run_container(image, variants, repo_files, canary, hook_files,
-                                   min(2.0, timeout_per_file), True, variants=True)
+                                   min(2.0, timeout_per_file), True, variants=True,
+                                   capture=not result.get("capture_unavailable"))
     if extra is None:
         result["variant_error"] = reason
     else:
@@ -786,7 +833,8 @@ def run_in_docker(
     return result, None
 
 
-def _run_container(image, plan, repo_files, canary, hook_files, timeout_per_file, instrument, variants=False):
+def _run_container(image, plan, repo_files, canary, hook_files, timeout_per_file, instrument,
+                   variants=False, capture=True):
     deadline = time.monotonic() + 15 if variants else None
     home = "/home/runner" if variants else CONTAINER_ROOT + "/home"
     repo = home + "/work/project/project" if variants else CONTAINER_REPO
@@ -799,6 +847,7 @@ def _run_container(image, plan, repo_files, canary, hook_files, timeout_per_file
     bundle = {
         "bootstrap": BOOTSTRAP_SOURCE,
         "variants": variants,
+        "capture": capture,
         "repo_dir": repo,
         "fake_home": home,
         "nonce": nonce,
@@ -814,7 +863,7 @@ def _run_container(image, plan, repo_files, canary, hook_files, timeout_per_file
     }
 
     container_name = f"gitcyber-sbx-{secrets.token_hex(6)}"
-    cmd = build_docker_command(container_name, image, variants=variants)
+    cmd = build_docker_command(container_name, image, variants=variants, capture=capture)
     data = json.dumps(bundle).encode("utf-8")
     wall_timeout = (timeout_per_file + 8.0) * max(1, len(plan)) + 40.0
     if deadline:
@@ -826,11 +875,15 @@ def _run_container(image, plan, repo_files, canary, hook_files, timeout_per_file
             capture_output=True,
             timeout=wall_timeout,
         )
+    except OSError:
+        return None, "Docker CLI could not start the sandbox."
     except subprocess.TimeoutExpired:
         return None, f"sandbox container exceeded {wall_timeout:.0f}s wall-clock limit and was destroyed"
     finally:
         _force_remove(container_name, max(0.1, deadline - time.monotonic()) if deadline else 20)
 
+    if capture and proc.returncode == 86:
+        return None, "network setup failed"
     result = _extract_result(proc.stdout, nonce)
     if result is None:
         err = proc.stderr.decode("utf-8", errors="ignore").strip()[-400:]

@@ -44,6 +44,7 @@ silicon valy buildathon/
 │   ├── analyzers/
 │   │   ├── __init__.py
 │   │   ├── static_ast.py                  # Couche 1 : aiguillage par langage, scripts npm, Shell/Build/CI, isolation par fichier
+│   │   ├── native_build.py                # Vérifications statiques de build.rs, go:generate et init()
 │   │   ├── py_ast.py                      # Couche 1 : arbre syntaxique Python, pliage des valeurs, décodeurs enchaînés
 │   │   ├── js_ast.py                      # Couche 1 : arbre syntaxique JS/TS (Tree-sitter), pliage des chaînes
 │   │   ├── remote_install.py              # `curl … | sh` : installeurs officiels reconnus sur l'URL téléchargée
@@ -76,6 +77,11 @@ silicon valy buildathon/
     ├── test_false_positives.py            # Non-régression sur faux positifs issus de dépôts GitHub réels
     ├── test_graph_and_scoring.py          # Tests graphe Mermaid, scoring et badge SVG
     ├── test_kernel_trace.py               # Tests unitaires de l'analyse strace (flux, inondation, évasion)
+    ├── test_native_build.py               # Directives Go, fonctions init et scripts Cargo
+    ├── test_sinkhole.py                   # DNS, TCP, HTTP, SNI TLS et preuves de capture
+    ├── test_sandbox_variants.py           # CI, arguments, horloges, isolement des captures par variante
+    ├── test_sandbox_runtime.py            # Runtime Docker, compatibilité de la trace et test gVisor conditionnel
+    ├── test_sandbox_ui.js                 # Rendu échappé et avertissements de couverture
     ├── test_sandbox_detonator.py          # Détonation, isolation, évasion, falsification & famine (local + Docker)
     ├── test_semantic_agent.py             # Consignes qui volent ou cachent (6 langues) vs vraie documentation, coût, mcp.json
     ├── test_ai_reviewer.py                # Agent IA face à un modèle simulé et manipulable
@@ -121,6 +127,7 @@ Lors d'un appel à `run_scan(ScanRequest)`, le pipeline exécute 7 étapes séqu
      - les appels réseau ou de processus, mais seulement dans un fichier qui manipule aussi des secrets ou se cache ;
      - les charges décodées (analysées à leur tour, sur 2 niveaux).
      Un fichier ainsi signalé est détoné par la sandbox. Le repliement est borné (profondeur, taille des chaînes, et 500 000 étapes ou 3 s par fichier : au-delà, les expressions ne sont plus suivies que sur 2 niveaux, assez pour voir `eval`, `require("x")` ou `child_process.exec`, et le fichier est signalé `medium`) ; ce qu'il ne sait pas résoudre est laissé à la sandbox et à la revue IA. Sans Tree-sitter installé, l'ancien analyseur par motifs reprend la main. Les imports locaux deviennent des arêtes du graphe.
+   - **Rust et Go**. L’analyse lexicale cible les scripts [`build.rs` de Cargo](https://doc.rust-lang.org/cargo/reference/build-scripts.html), les fonctions `init()` de Go et les directives [`//go:generate`](https://pkg.go.dev/cmd/go#hdr-Generate_Go_files_by_processing_source). Elle recherche des lectures de secrets, des appels réseau et des lancements de shell ou de clients de téléchargement. Les directives nécessitent un appel explicite à `go generate`. Aucun compilateur ni gestionnaire de paquets supplémentaire dans l’image. Les résultats de cette analyse restent des indices statiques.
    - **Build / CI / `package.json`** : inspection des scripts npm (`preinstall`, `postinstall`...), `Makefile`, `Dockerfile`, `.sh` et `.github/workflows/*.yml`.
    - **`curl … | sh` (`analyzers/remote_install.py`)** : un téléchargement envoyé à un shell (`| sh`, `| bash -s`, `| sudo -E bash -`, `| /bin/sh`…) est `critical` dans un script ou un workflow, `medium` dans un fichier d'agent (`critical` s'il demande aussi de le cacher). Deux exceptions : le *one-liner* officiel d'un outil (rustup, uv, Bun, Docker, NodeSource, nvm, Homebrew…) est `low` dans un workflow GitHub, et n'est pas signalé dans un fichier d'agent. L'exception se décide sur le téléchargement, jamais sur le texte de la ligne :
      - chaque commande `curl`/`wget` de la ligne ne télécharge que des URL `https://` dont l'hôte est exactement celui d'un installeur officiel ; sur `raw.githubusercontent.com`, il faut aussi le chemin du projet, sans `..` ni `%` ;
@@ -166,7 +173,7 @@ Lors d'un appel à `run_scan(ScanRequest)`, le pipeline exécute 7 étapes séqu
 6. **Couche 2 — Détonation Canary Sandbox (`sandbox/detonator.py`, `sandbox/docker_backend.py`, `sandbox/kernel_trace.py`)**
    - **Plan de détonation** (au plus 8 cibles) : fichiers `.py` prioritaires (`setup.py`, entrypoints, fichiers signalés par l'analyse statique), scripts npm `preinstall`/`install`/`postinstall`/`prepare`, `Makefile` signalé, scripts shell signalés ou nommés `install.sh`/`setup.sh`/`bootstrap.sh`, fichiers JavaScript signalés.
    - **Conteneur jetable par passe** construit depuis `python:3.12-slim` **épinglé par digest** (+ `strace`, `nodejs`, `make`, `curl`, `netcat`), tag `gitcyber-sandbox:<hash du Dockerfile>`, construit au démarrage du serveur (préchauffage). Options : `tini` comme PID 1, `--network none`, `--dns 127.0.0.1`, `--read-only`, `--cap-drop ALL` (+ `SETUID`/`SETGID`/`KILL` pour l'orchestrateur seul), `no-new-privileges`, `--ipc none`, `--pids-limit 128`, `--memory 512m`, `--cpus 2`, `ulimit` fichiers, tmpfs `noexec,nosuid,nodev`. Aucun montage ni variable de l'hôte : fichiers, canaris et hooks arrivent par `stdin`, le résultat repart sur `stdout` encadré par un nonce.
-   - **Capture réseau**. Le conteneur ne possède que la boucle locale. Avant de lire le dépôt, le démarrage configure des routes locales vers `lo` et une redirection nftables par uid. `setpriv` retire `NET_ADMIN` et `SETPCAP` de la limite des capacités avant de lancer `tini`. Une erreur de configuration interrompt le démarrage. Un processus distinct (uid 65534) répond aux requêtes DNS et accepte les flux TCP. Par cible, il analyse les 64 premiers Kio de 16 connexions et jusqu’à 32 questions DNS UDP. Le rapport présente un extrait échappé, la destination d’origine et, pour TLS, le SNI si disponible. Une valeur canari captée en clair, en Base64, en hexadécimal ou en encodage URL confirme une tentative d’exfiltration. Aucune donnée ne part sur Internet.
+   - **Capture réseau**. Le conteneur ne possède que la boucle locale. Avant de lire le dépôt, le démarrage configure des routes locales vers `lo` et une redirection nftables par uid. `setpriv` retire `NET_ADMIN` et `SETPCAP` de la limite des capacités avant de lancer `tini`. Une erreur de configuration interrompt cette passe. Une exception sous gVisor est décrite dans la procédure Linux. Un processus distinct (uid 65534) répond aux requêtes DNS et accepte les flux TCP. Par cible, il analyse les 64 premiers Kio de 16 connexions et jusqu’à 32 questions DNS UDP. Le rapport présente un extrait échappé, la destination d’origine et, pour TLS, le SNI si disponible. Une valeur canari captée en clair, en Base64, en hexadécimal ou en encodage URL confirme une tentative d’exfiltration. Aucune donnée ne part sur Internet.
    - **Orchestrateur interne** (root, ne charge jamais de code du dépôt) : chaque cible tourne sous **son propre uid non privilégié** (`1000 + i`, comptes nommés de l’image), avec zéro capability, sous `strace -f`. Les cibles ne peuvent ni se signaler, ni se tracer, ni tuer l'orchestrateur ; leurs processus résiduels sont tués par uid à la fin de chaque cible.
    - **Trace noyau** : `strace` (filtre `seccomp-bpf`) écrit dans un FIFO réservé à root, analysé au fil de l'eau dans l'orchestrateur par `kernel_trace.TraceParser` : `execve` (commande complète), `connect` (IP:port), noms DNS demandés (requêtes envoyées sur loopback), ouverture des canaris, accès aux preuves ou aux hooks, écritures hors espace de travail. Un canari lu sans écrire son chemin est retrouvé : répertoire courant (`cd ~/.ssh && cat id_rsa`), descripteur de répertoire, `/proc/self/fd/N`, lien symbolique ou physique, renommage ; un programme exécuté depuis la mémoire (`memfd`, malgré `noexec`) est signalé. Rien n'est écrit sur disque : remplir le tmpfs ne coupe pas la trace, et inonder la trace ralentit la cible au lieu de perdre des lignes. Un quota par type d'événement empêche qu'un bruit d'un type (milliers d'écritures refusées) évince une preuve d'un autre type (lecture de canari, DNS) ; ce qui est écarté est compté et signalé (« Kernel Trace Flooded »).
    - **Hooks Python** (`sitecustomize.py`) : monkey-patch de `open`, `socket`, `urllib`, `http.client`, `subprocess`, `os.system`… plus un **audit hook PEP 578** (`sys.addaudithook`, non désinstallable) qui voit aussi `os.open`, `_socket`, `os.exec*`, `posix_spawn`, `ctypes.dlopen/dlsym`, les liens et renommages d'un canari, et bloque l'introspection `gc` utilisée pour le neutraliser. Les événements passent par un pipe hérité que l'orchestrateur vide en continu : un événement émis ne peut plus être effacé. Node.js reçoit un préchargement qui remplace les modules manquants.
@@ -223,7 +230,7 @@ Toutes les variables sont **optionnelles** (le cœur fonctionne hors-ligne sur l
 | `GITCYBER_LLM_MAX_OUTPUT_TOKENS` | Jetons de sortie maximum par réponse (défaut `2000`, `8000` pour OpenRouter). |
 | `GITCYBER_SANDBOX` | `auto` (défaut), `docker` ou `local`. Voir Couche 2 ci-dessus. |
 | `GITCYBER_SANDBOX_IMAGE` | Remplace l'image de détonation (défaut : `gitcyber-sandbox:<hash>`, construite localement depuis une base épinglée par digest). Une image de remplacement doit fournir `iproute2`, `nftables`, `tini`, `python3`, `strace`, `setpriv`, `node`, `make` et des comptes pour les uid 1000 à 1007. |
-| `GITCYBER_DOCKER_RUNTIME` | Runtime Docker optionnel, ex. `runsc` pour gVisor (noyau en espace utilisateur entre le conteneur et l'hôte). Non testé ici : si `strace` n'y fonctionne pas, le rapport l'indique (« Kernel Trace Unavailable »). |
+| `GITCYBER_DOCKER_RUNTIME` | Runtime optionnel, par exemple `runsc` pour gVisor. Le démon sélectionné doit annoncer ce nom exact. En cas d’absence ou d’échec de la vérification, la détonation Docker est ignorée. `/api/health` expose `sandbox.runtime_available`. |
 | `DOCKER_HOST` | Démon Docker à utiliser (variable standard du client Docker), ex. `ssh://user@sandbox-vm` pour détoner sur une VM dédiée plutôt que sur la machine qui sert l'API. |
 | `GITCYBER_SKIP_PREWARM` | `1` pour ne pas construire l'image de sandbox au démarrage du serveur. |
 | `GITCYBER_ALLOW_PRIVATE_REPOS` | `1` pour autoriser le scan des dépôts privés accessibles au `GITHUB_TOKEN`. **À n'activer que si l'API n'est pas publique** : tout visiteur pourrait lire ces dépôts via le rapport. |
@@ -248,8 +255,22 @@ python -c "from backend.sandbox.docker_backend import ensure_image; ensure_image
 # Lancer le serveur web (interface + API)
 python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
 
-# Exécuter la suite de tests actuelle
-python -m pytest -v
+# Exécuter la suite Python et les deux tests de rendu avec Node.js
+python -m pytest -q
+node --test tests/test_sandbox_ui.js
 ```
+
+### Vérifier gVisor sur un hôte Linux
+
+1. Sur un hôte de test Linux, suivre le [guide d’installation de gVisor](https://gvisor.dev/docs/user_guide/install/). Si le paquet ne déclare pas déjà le runtime, suivre la [procédure Docker officielle](https://gvisor.dev/docs/user_guide/quick_start/docker/) avec `sudo runsc install`, puis redémarrer Docker pendant une fenêtre de maintenance.
+2. Vérifier les runtimes du démon et lancer le test d’intégration depuis le dépôt. Le test se déclare ignoré si `runsc` est absent.
+
+```bash
+docker info --format '{{json .Runtimes}}'
+GITCYBER_SANDBOX=docker GITCYBER_DOCKER_RUNTIME=runsc python -m pytest -q -rs tests/test_sandbox_runtime.py::test_runsc_integration
+```
+
+3. Démarrer le serveur avec les mêmes variables et consulter `/api/health`, puis l’onglet Sandbox d’un scan de démo. La présence du runtime dans la liste ne garantit pas la disponibilité de `strace`. GitCyber vérifie une lecture réelle après abandon des privilèges. Le rapport distingue le traçage sans filtre seccomp, la trace partielle et l’absence de trace.
+4. Si la route locale ou nftables échoue avant la lecture du dépôt, GitCyber réessaie dans un conteneur neuf sous `runsc` avec `--network none`, sans les deux capacités d’installation et avec le blocage réseau des hooks Python. L’avertissement « Network Capture Unavailable » indique la perte de capture. Aucun changement automatique de runtime.
 
 > **Important pour la reprise :** Consultez impérativement [`STATUS.md`](STATUS.md) pour connaître l'état exact de ce qui est vérifié, les limites critiques de sécurité du bac à sable actuel et les faiblesses de la couverture de tests avant toute mise en production ou poursuite du développement. Voir aussi [`IMPROVEMENTS.md`](IMPROVEMENTS.md) pour le backlog technique.

@@ -6,6 +6,7 @@ import json
 import re
 
 from backend.analyzers.js_ast import analyze_js_ts
+from backend.analyzers.native_build import analyze_native_build
 from backend.analyzers.py_ast import analyze_python, build_python_module_map
 from backend.analyzers.py_ast import has_suspicious_decoded_content as _has_suspicious_decoded_content
 from backend.analyzers.py_ast import try_decode_base64 as _try_decode_base64
@@ -338,6 +339,8 @@ def _analyze_file(
 ) -> tuple[list[Finding], list[tuple[str, str]]]:
     lower_path = rf.path.replace("\\", "/").lower()
     basename = lower_path.rsplit("/", 1)[-1]
+    if basename == "build.rs" or lower_path.endswith(".go"):
+        return analyze_native_build(rf), []
     if rf.language == "python":
         return analyze_python(rf, py_modules)
     if rf.language in {"javascript", "typescript"}:

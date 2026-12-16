@@ -220,7 +220,7 @@ class TraceParser:
         self._seen: set[tuple[str, str, bool]] = set()
         self._pending: dict[str, str] = {}
         self._udp: set[tuple[str, str]] = set()
-        self._first_exec_seen = False
+        self.saw_exec = False
         self._skip_execs: dict[str, int] = {}
         # (pid, fd) -> the path that fd was opened on, so a later openat(fd, "name") resolves to
         # the real file even though "name" alone reveals nothing. Every table below is bounded so
@@ -343,10 +343,10 @@ class TraceParser:
     def _exec(self, pid: str, name: str, strings: list[bytes], failed: bool) -> None:
         if failed:
             return
-        if not self._first_exec_seen:
+        if not self.saw_exec:
             # The very first exec is the sandbox's launcher (setpriv); it and the
             # interpreter it starts are the sandbox's own, not the target's doing.
-            self._first_exec_seen = True
+            self.saw_exec = True
             if strings and b"setpriv" in strings[0]:
                 self._skip_execs[pid] = 2
         if self._skip_execs.get(pid, 0) > 0:

@@ -139,9 +139,9 @@ async def run_scan(request: ScanRequest, progress_cb: ProgressCallback = None) -
         # Built-in demo repos are trusted fixtures; anything fetched from GitHub is not.
         sandbox_backend = await asyncio.to_thread(resolve_backend, is_demo)
         label = {
-            "docker": "isolated Docker container (no network, read-only, no capabilities)",
+            "docker": "isolated Docker container (no external network, read-only root, unprivileged targets)",
             "local": "local hook runner (development mode, not isolated)",
-            "unavailable": "nothing: Docker is unavailable, runtime detonation skipped",
+            "unavailable": "nothing: Docker or requested runtime unavailable, detonation skipped",
         }[sandbox_backend]
         await _emit(progress_cb, "sandbox", 85, f"Detonating modules inside Canary Sandbox: {label}...")
         sandbox_events, sandbox_findings, executed_files = await asyncio.to_thread(
@@ -195,7 +195,8 @@ async def run_scan(request: ScanRequest, progress_cb: ProgressCallback = None) -
         "medium": sum(1 for f in all_findings if f.severity == "medium"),
         "low": sum(1 for f in all_findings if f.severity == "low"),
         "blocked_syscalls": sum(1 for e in sandbox_events if e.blocked),
-        "canary_hits": sum(1 for e in sandbox_events if e.event_type in {"CANARY_ACCESS", "CANARY_EXFIL"}),
+        "canary_hits": sum(1 for e in sandbox_events if e.event_type in {"CANARY_ACCESS", "CANARY_EXFIL"}
+                           or (e.source == "sinkhole" and e.canary_tokens_hit)),
         "malicious_deps": sum(1 for d in dependencies if d.risk == "malicious"),
     }
 

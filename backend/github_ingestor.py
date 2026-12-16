@@ -56,6 +56,8 @@ _BINARY_EXTS = {
 }
 
 _EXT_LANG_MAP = {
+    ".go": "go",
+    ".rs": "rust",
     ".py": "python",
     ".pyw": "python",
     ".js": "javascript",
@@ -201,7 +203,7 @@ def classify_file(path: str) -> tuple[str, FileCategory]:
         ext = os.path.splitext(basename)[1]
         return _EXT_LANG_MAP.get(ext, "text"), "dependency"
 
-    if basename in {"setup.py", "setup.cfg", "makefile", "dockerfile"} or lower.startswith(".github/workflows/"):
+    if basename in {"setup.py", "setup.cfg", "makefile", "dockerfile", "build.rs"} or lower.startswith(".github/workflows/"):
         if basename == "makefile":
             return "makefile", "build"
         if basename == "dockerfile":
@@ -213,7 +215,7 @@ def classify_file(path: str) -> tuple[str, FileCategory]:
         return "markdown", "doc"
 
     ext = os.path.splitext(basename)[1]
-    if ext in {".py", ".pyw", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".sh", ".bash", ".zsh", ".ps1"}:
+    if ext in {".go", ".py", ".pyw", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".sh", ".bash", ".zsh", ".ps1"}:
         return _EXT_LANG_MAP.get(ext, "text"), "code"
 
     if ext in {".json", ".toml", ".yml", ".yaml", ".ini", ".cfg", ".env"}:
