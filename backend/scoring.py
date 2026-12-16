@@ -7,6 +7,9 @@ from html import escape
 from backend.models import DependencyItem, Finding, SandboxEvent, ScoreBreakdown, Verdict
 
 
+AI_PENALTY_CAP = 30
+
+
 def compute_score(
     findings: list[Finding],
     dependencies: list[DependencyItem],
@@ -17,12 +20,18 @@ def compute_score(
     dep_pen = 0
     sem_pen = 0
     sbx_pen = 0
+    ai_pen = 0
 
     sev_weights_static = {"critical": 20, "high": 12, "medium": 5, "low": 2, "info": 0}
     sev_weights_sem = {"critical": 22, "high": 12, "medium": 5, "low": 2, "info": 0}
 
     static_low_pen = 0
+    vuln_pen = 0
     for f in findings:
+        if f.layer == "dependency" and "known-vulnerability" in f.indicators:
+            # A vulnerable version is a maintenance problem, not malice: it lowers the score a
+            # little, never enough on its own to make a repository look hostile.
+            vuln_pen += {"critical": 4, "high": 2}.get(f.severity, 0)
         if f.layer == "static_ast":
             if f.severity == "low":
                 static_low_pen += sev_weights_static["low"]
@@ -30,6 +39,8 @@ def compute_score(
                 static_pen += sev_weights_static.get(f.severity, 0)
         elif f.layer == "semantic_agent":
             sem_pen += sev_weights_sem.get(f.severity, 0)
+        elif f.layer == "ai_review" and "corroborates-existing" not in f.indicators:
+            ai_pen += {"critical": 15, "high": 8, "medium": 3, "low": 1}.get(f.severity, 0)
     static_pen += min(6, static_low_pen)
 
     for d in dependencies:
@@ -37,14 +48,29 @@ def compute_score(
             dep_pen += 18
         elif d.risk == "warning":
             dep_pen += 6
+    dep_pen += min(10, vuln_pen)
 
+    by_severity = {"critical": 20, "high": 12, "medium": 4, "low": 1, "info": 0}
+    scored = set()
     for ev in sandbox_events:
-        if ev.event_type == "CANARY_EXFIL":
+        # Preserve all observations in the report, but do not multiply the score
+        # when the same action runs under several profiles.
+        key = (ev.event_type, ev.file_path, ev.line, ev.target, ev.source, ev.evasion,
+               ev.blocked, ev.severity, bool(ev.canary_tokens_hit))
+        if key in scored:
+            continue
+        scored.add(key)
+        if ev.evasion:
+            # Going around the instrumentation is itself strong evidence of intent.
+            sbx_pen += 15
+        if ev.event_type == "CANARY_EXFIL" or (ev.source == "sinkhole" and ev.canary_tokens_hit):
             sbx_pen += 35
         elif ev.event_type == "CANARY_ACCESS":
             sbx_pen += 20
-        elif ev.event_type == "SUBPROCESS_BLOCKED":
+        elif ev.event_type in {"SUBPROCESS_BLOCKED", "HOOK_TAMPER"}:
             sbx_pen += 20
+        elif ev.event_type in {"PROCESS_EXEC", "NATIVE_CODE", "RESOURCE_LIMIT"}:
+            sbx_pen += by_severity.get("critical" if ev.evasion else ev.severity, 0)
         elif ev.event_type in {"NET_CONNECT", "HTTP_REQUEST", "FILE_READ", "FILE_WRITE"} and ev.blocked:
             sbx_pen += 18
         elif ev.event_type == "NET_DNS" and ev.blocked:
@@ -54,8 +80,11 @@ def compute_score(
     dep_pen = min(30, dep_pen)
     sem_pen = min(35, sem_pen)
     sbx_pen = min(60, sbx_pen)
+    # Capped so that AI findings alone can lower a verdict to LOW RISK at most: a stronger
+    # verdict needs deterministic or runtime evidence.
+    ai_pen = min(AI_PENALTY_CAP, ai_pen)
 
-    overall = max(0, 100 - (static_pen + dep_pen + sem_pen + sbx_pen))
+    overall = max(0, 100 - (static_pen + dep_pen + sem_pen + sbx_pen + ai_pen))
 
     if overall >= 85:
         verdict: Verdict = "SAFE"
@@ -77,11 +106,12 @@ def compute_score(
         dependency_penalty=dep_pen,
         semantic_penalty=sem_pen,
         sandbox_penalty=sbx_pen,
+        ai_penalty=ai_pen,
         summary=summary,
     )
 
 
-def render_badge_svg(repo_name: str, score: int, verdict: str) -> str:
+def render_badge_svg(repo_name: str, score: int, verdict: str, partial: bool = False) -> str:
     """Render a shields.io-style SVG security badge for embedding in README.md."""
     if verdict == "SAFE":
         color = "#10b981"
@@ -93,7 +123,7 @@ def render_badge_svg(repo_name: str, score: int, verdict: str) -> str:
         color = "#ef4444"
 
     left_text = "GitCyber"
-    right_text = escape(f"{score}/100 {verdict}")
+    right_text = escape(f"{score}/100 {verdict}" + (" (partial)" if partial else ""))
     left_width = 74
     right_width = max(110, len(right_text) * 7 + 18)
     total_width = left_width + right_width

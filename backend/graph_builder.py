@@ -108,6 +108,12 @@ def build_security_graph(
             short_t = ev.target.replace("\\", "/").split("/")[-1]
             lines.append(f'    {cid}["Canary Trap: {_clean(short_t, 28)}"]:::canary')
             _add_edge(f"{src_id} -.->|READ CANARY| {cid}")
+        elif ev.event_type == "PROCESS_EXEC" and not ev.blocked:
+            if ev.severity not in {"critical", "high"} and not ev.evasion:
+                continue
+            xid = _get_id("exec", ev.target)
+            lines.append(f'    {xid}["Exec: {_clean(ev.target, 32)}"]:::blocked')
+            _add_edge(f"{src_id} ==>|{'EVASIVE EXEC' if ev.evasion else 'SPAWNED'}| {xid}")
         elif ev.blocked:
             bid = _get_id("blk", f"{ev.event_type}:{ev.target}")
             lines.append(f'    {bid}["Blocked: {_clean(ev.target, 32)}"]:::blocked')

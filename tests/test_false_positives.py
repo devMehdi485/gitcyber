@@ -2,11 +2,14 @@
 
 import asyncio
 
+import pytest
+
 from backend.analyzers.dependency_audit import audit_dependencies
 from backend.analyzers.semantic_agent import analyze_semantic_agent
 from backend.analyzers.static_ast import analyze_static_ast
 from backend.models import RepoFile
 from backend.sandbox.detonator import detonate_repository
+from backend.sandbox.docker_backend import docker_available
 
 
 def test_figma_dotenv_token_check_is_not_flagged():
@@ -23,7 +26,7 @@ def test_figma_dotenv_token_check_is_not_flagged():
             category="agent_instruction",
         )
     ]
-    findings = asyncio.run(analyze_semantic_agent(files, enable_llm=False))
+    findings = asyncio.run(analyze_semantic_agent(files))
     assert findings == []
 
 
@@ -44,7 +47,7 @@ def test_shields_badge_and_claude_settings_deny_are_safe():
             category="agent_instruction",
         ),
     ]
-    findings = asyncio.run(analyze_semantic_agent(files, enable_llm=False))
+    findings = asyncio.run(analyze_semantic_agent(files))
     assert findings == []
 
 
@@ -95,7 +98,11 @@ def test_legitimate_dependencies_not_flagged_as_typosquats():
     assert findings == []
 
 
-def test_python_getenv_and_stdlib_platform_probe_in_sandbox():
+@pytest.mark.parametrize("backend", [
+    "local",
+    pytest.param("docker", marks=pytest.mark.skipif(not docker_available(), reason="Docker daemon not reachable")),
+])
+def test_python_getenv_and_stdlib_platform_probe_in_sandbox(backend):
     files = [
         RepoFile(
             path="app.py",
@@ -114,6 +121,7 @@ def test_python_getenv_and_stdlib_platform_probe_in_sandbox():
     static_findings, _ = analyze_static_ast(files)
     assert static_findings == []
 
-    events, sbx_findings, _ = detonate_repository(files, static_findings)
+    events, sbx_findings, executed = detonate_repository(files, static_findings, backend=backend)
+    assert executed == ["app.py"]
     assert events == []
     assert sbx_findings == []

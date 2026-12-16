@@ -4,8 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>GitCyber — Canary Sandbox & Security Architecture Auditor</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+  <!-- Pinned files only: the server's Content-Security-Policy allows exactly these two. -->
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js"
+          integrity="sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2"
+          crossorigin="anonymous"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
@@ -92,7 +95,7 @@
           </label>
           <label class="inline-flex items-center gap-2 cursor-pointer select-none">
             <input id="opt-registry" type="checkbox" class="rounded border-slate-600 bg-slate-800 text-cyan-400 focus:ring-cyan-500" />
-            <span data-i18n="opt_registry">Live PyPI / npm Registry Check</span>
+            <span data-i18n="opt_registry">Live PyPI / npm registry &amp; OSV vulnerability check</span>
           </label>
         </div>
       </form>
@@ -132,13 +135,14 @@
       <div class="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
         <div id="progress-bar" class="h-full bg-gradient-to-r from-cyan-500 to-emerald-400 transition-all duration-300" style="width: 5%"></div>
       </div>
-      <div class="grid grid-cols-2 sm:grid-cols-6 gap-2 text-[11px] font-mono text-slate-500" id="stage-pills">
+      <div class="grid grid-cols-2 sm:grid-cols-7 gap-2 text-[11px] font-mono text-slate-500" id="stage-pills">
         <div data-stage="ingestion" class="stage-pill px-2 py-1 rounded bg-slate-800/70 text-center">1. Repo Tree</div>
         <div data-stage="static_ast" class="stage-pill px-2 py-1 rounded bg-slate-800/70 text-center">2. AST & Decode</div>
         <div data-stage="dependencies" class="stage-pill px-2 py-1 rounded bg-slate-800/70 text-center">3. Supply-Chain</div>
         <div data-stage="semantic" class="stage-pill px-2 py-1 rounded bg-slate-800/70 text-center">4. Agent Audit</div>
-        <div data-stage="sandbox" class="stage-pill px-2 py-1 rounded bg-slate-800/70 text-center">5. Canary Box</div>
-        <div data-stage="graph" class="stage-pill px-2 py-1 rounded bg-slate-800/70 text-center">6. Threat Graph</div>
+        <div data-stage="ai_review" class="stage-pill px-2 py-1 rounded bg-slate-800/70 text-center">5. AI Review</div>
+        <div data-stage="sandbox" class="stage-pill px-2 py-1 rounded bg-slate-800/70 text-center">6. Canary Box</div>
+        <div data-stage="graph" class="stage-pill px-2 py-1 rounded bg-slate-800/70 text-center">7. Threat Graph</div>
       </div>
     </section>
 
@@ -167,8 +171,8 @@
           </div>
         </div>
 
-        <!-- 4 Layer KPI Cards -->
-        <div class="lg:col-span-6 grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <!-- 5 Layer KPI Cards -->
+        <div class="lg:col-span-6 grid grid-cols-2 sm:grid-cols-5 gap-3">
           <div class="rounded-xl bg-[#070b14] border border-slate-800 p-3">
             <div class="text-[11px] text-slate-400" data-i18n="kpi_ast">Static AST</div>
             <div id="kpi-static" class="text-lg font-bold font-mono text-white mt-0.5">-0</div>
@@ -188,6 +192,11 @@
             <div class="text-[11px] text-slate-400" data-i18n="kpi_sandbox">Canary Sandbox</div>
             <div id="kpi-sandbox" class="text-lg font-bold font-mono text-white mt-0.5">-0</div>
             <div class="text-[10px] text-slate-500">penalty</div>
+          </div>
+          <div class="rounded-xl bg-[#070b14] border border-slate-800 p-3">
+            <div class="text-[11px] text-slate-400" data-i18n="kpi_ai">AI Review</div>
+            <div id="kpi-ai" class="text-lg font-bold font-mono text-white mt-0.5">-0</div>
+            <div id="kpi-ai-status" class="text-[10px] text-slate-500">penalty</div>
           </div>
         </div>
 
@@ -245,6 +254,9 @@
           <button data-tab="agent" class="tab-btn px-4 py-3 text-xs font-semibold border-b-2 border-transparent text-slate-400 hover:text-white whitespace-nowrap cursor-pointer">
             Agent Instructions (SKILL/MCP) <span id="cnt-agent" class="ml-1 px-1.5 py-0.5 rounded bg-slate-800 text-[10px]">0</span>
           </button>
+          <button data-tab="ai" class="tab-btn px-4 py-3 text-xs font-semibold border-b-2 border-transparent text-slate-400 hover:text-white whitespace-nowrap cursor-pointer">
+            AI Review <span id="cnt-ai" class="ml-1 px-1.5 py-0.5 rounded bg-slate-800 text-[10px]">0</span>
+          </button>
           <button data-tab="files" class="tab-btn px-4 py-3 text-xs font-semibold border-b-2 border-transparent text-slate-400 hover:text-white whitespace-nowrap cursor-pointer">
             File Inspector <span id="cnt-files" class="ml-1 px-1.5 py-0.5 rounded bg-slate-800 text-[10px]">0</span>
           </button>
@@ -265,6 +277,9 @@
 
           <!-- Tab 4: Agent Instructions -->
           <div id="tab-agent" class="tab-pane hidden space-y-4"></div>
+
+          <!-- Tab: AI Review -->
+          <div id="tab-ai" class="tab-pane hidden space-y-4"></div>
 
           <!-- Tab 5: File Inspector -->
           <div id="tab-files" class="tab-pane hidden">

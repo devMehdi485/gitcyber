@@ -7,12 +7,13 @@ const I18N = {
       "Le « GitDiagram » de la cybersécurité : analyse AST récursive, audit supply-chain, inspection des instructions d'agents (SKILL.md / MCP) et exécution dans un bac à sable canari avec blocage réseau en direct.",
     scan_btn: "Détoner & Auditer",
     opt_sandbox: "Détonation Canary Sandbox (hooks socket & open)",
-    opt_registry: "Vérification PyPI / npm en direct",
+    opt_registry: "Registres PyPI / npm et vulnérabilités (OSV) en direct",
     demo_heading: "Scénarios de détonation intégrés (1 clic)",
     kpi_ast: "AST Statique",
     kpi_deps: "Supply-Chain",
     kpi_agent: "Audit Agent",
     kpi_sandbox: "Canary Sandbox",
+    kpi_ai: "Revue IA",
     graph_title: "Graphe d'Architecture Sécuritaire & Chaîne d'Attaque (Mermaid.js)",
   },
   en: {
@@ -21,12 +22,13 @@ const I18N = {
       "The GitDiagram of Cybersecurity: recursive AST & obfuscation decoding, supply-chain typosquatting audit, AI agent instruction inspection (SKILL.md / MCP), and live Canary Sandbox detonation.",
     scan_btn: "Detonate & Audit",
     opt_sandbox: "Canary Sandbox Detonation (socket & open hooks)",
-    opt_registry: "Live PyPI / npm Registry Check",
+    opt_registry: "Live PyPI / npm registry & OSV vulnerability check",
     demo_heading: "Built-in Detonation Scenarios (1-click)",
     kpi_ast: "Static AST",
     kpi_deps: "Supply-Chain",
     kpi_agent: "Agent Audit",
     kpi_sandbox: "Canary Sandbox",
+    kpi_ai: "AI Review",
     graph_title: "Security Architecture & Attack-Chain Graph (Mermaid.js)",
   },
 };
@@ -40,7 +42,9 @@ if (window.mermaid) {
   window.mermaid.initialize({
     startOnLoad: false,
     theme: "dark",
-    securityLevel: "loose",
+    // "strict": labels are sanitized and click callbacks disabled (defense in depth; the
+    // server already strips markup from every label).
+    securityLevel: "strict",
     flowchart: { curve: "basis", htmlLabels: true },
   });
 }
@@ -83,7 +87,7 @@ function updateProgress(stage, percent, message) {
   document.getElementById("progress-pct").textContent = `${percent}%`;
   document.getElementById("progress-bar").style.width = `${percent}%`;
 
-  const order = ["ingestion", "static_ast", "dependencies", "semantic", "sandbox", "graph"];
+  const order = ["ingestion", "static_ast", "dependencies", "semantic", "ai_review", "sandbox", "graph"];
   const curIdx = order.indexOf(stage);
   document.querySelectorAll(".stage-pill").forEach((pill) => {
     const pStage = pill.getAttribute("data-stage");
@@ -277,13 +281,24 @@ function renderReport(report) {
   pill.textContent = verdict;
 
   document.getElementById("repo-title").textContent = report.repo_name;
-  document.getElementById("repo-meta").textContent = `${report.files_scanned} files • branch:${report.branch} • ${report.duration_ms}ms`;
-  document.getElementById("score-summary").textContent = report.score.summary;
+  const cov = report.coverage || { complete: true };
+  const commit = report.commit_sha ? ` @${report.commit_sha.slice(0, 7)}` : "";
+  const filesText = cov.complete
+    ? `${report.files_scanned} files`
+    : `${cov.fetched_files}/${cov.eligible_files} files (PARTIAL)`;
+  document.getElementById("repo-meta").textContent = `${filesText} • branch:${report.branch}${commit} • ${report.duration_ms}ms`;
+  const summaryEl = document.getElementById("score-summary");
+  summaryEl.textContent = report.score.summary;
+  summaryEl.classList.toggle("text-amber-300", !cov.complete);
+  summaryEl.classList.toggle("text-slate-300", !!cov.complete);
 
   document.getElementById("kpi-static").textContent = `-${report.score.static_penalty}`;
   document.getElementById("kpi-deps").textContent = `-${report.score.dependency_penalty}`;
   document.getElementById("kpi-semantic").textContent = `-${report.score.semantic_penalty}`;
   document.getElementById("kpi-sandbox").textContent = `-${report.score.sandbox_penalty}`;
+  const ai = report.ai_review || { status: "disabled" };
+  document.getElementById("kpi-ai").textContent = ai.status === "completed" ? `-${report.score.ai_penalty || 0}` : "—";
+  document.getElementById("kpi-ai-status").textContent = ai.status === "completed" ? "penalty (max 30)" : AI_STATUS[ai.status] || ai.status;
 
   // Tab Counts
   const agentFindings = report.findings.filter((f) => f.layer === "semantic_agent");
@@ -292,12 +307,15 @@ function renderReport(report) {
   document.getElementById("cnt-deps").textContent = String(report.dependencies.length);
   document.getElementById("cnt-agent").textContent = String(agentFindings.length);
   document.getElementById("cnt-files").textContent = String(report.files.length);
+  const aiFindings = report.findings.filter((f) => f.layer === "ai_review");
+  document.getElementById("cnt-ai").textContent = String(aiFindings.length);
 
   renderMermaidGraph(report.mermaid_code);
   renderSandboxTab(report);
   renderFindingsTab(report.findings);
   renderDepsTab(report.dependencies);
   renderAgentTab(agentFindings);
+  renderAiTab(report, aiFindings);
   renderFilesTab(report.files);
   renderBadgeTab(report);
 }
@@ -308,15 +326,38 @@ function renderSandboxTab(report) {
     ? report.sandbox_executed_files.map((f) => `<code class="px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300">${escapeHtml(f)}</code>`).join(" ")
     : '<span class="text-slate-500">None</span>';
 
+  const backendLabels = {
+    docker: ["Docker isolated (no external network · read-only root · unprivileged uid)", "text-emerald-300 border-emerald-500/40"],
+    local: ["Local hooks only (dev mode, NOT isolated)", "text-amber-300 border-amber-500/40"],
+    unavailable: ["Skipped: Docker or requested runtime unavailable", "text-amber-300 border-amber-500/40"],
+    disabled: ["Disabled", "text-slate-400 border-slate-700"],
+  };
+  const [backendText, backendCls] = backendLabels[report.sandbox_backend] || backendLabels.disabled;
+  const notices = (report.findings || [])
+    .filter((f) => f.layer === "canary_sandbox" && f.indicators?.includes("sandbox-status"))
+    .map((f) => `<div class="w-full text-amber-300"><strong>${escapeHtml(f.title)}</strong> ${escapeHtml(f.description)}</div>`)
+    .join("");
+
   const header = `
     <div class="rounded-xl bg-[#050810] border border-slate-800 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
-      <div><span class="text-slate-400">Detonated Python targets:</span> ${execList}</div>
+      <div class="w-full"><span class="text-slate-400">Sandbox backend:</span> <span class="px-1.5 py-0.5 rounded border ${backendCls}">${escapeHtml(backendText)}</span></div>
+      ${notices}
+      <div><span class="text-slate-400">Detonated targets:</span> ${execList}</div>
       <div class="text-slate-400">Blocked syscalls: <strong class="text-red-400">${report.stats.blocked_syscalls || 0}</strong> • Canary hits: <strong class="text-purple-400">${report.stats.canary_hits || 0}</strong></div>
     </div>
   `;
 
+  if (report.sandbox_backend === "unavailable" || report.sandbox_backend === "disabled") {
+    el.innerHTML = header + `<div class="rounded-xl border border-amber-500/30 bg-amber-950/20 p-5 text-sm text-amber-300">No runtime detonation was performed for this scan. ${
+      report.sandbox_backend === "unavailable"
+        ? "The requested Docker environment was unavailable."
+        : "The Canary Sandbox was disabled for this scan."
+    } Results come from the static, dependency and semantic layers only.</div>`;
+    return;
+  }
+
   if (!report.sandbox_events.length) {
-    el.innerHTML = header + `<div class="rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-5 text-sm text-emerald-300">Zero malicious syscalls, canary accesses, or outbound network attempts recorded during sandbox detonation.</div>`;
+    el.innerHTML = notices ? header : header + `<div class="rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-5 text-sm text-emerald-300">Zero malicious syscalls, canary accesses, or outbound network attempts recorded during sandbox detonation.</div>`;
     return;
   }
 
@@ -327,6 +368,15 @@ function renderSandboxTab(report) {
         : ev.blocked
         ? '<span class="px-2 py-0.5 rounded bg-red-500/20 text-red-300 border border-red-500/40 text-[10px] font-bold">BLOCKED</span>'
         : '<span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] font-bold">OBSERVED</span>';
+
+      const origin = ev.source === "sinkhole"
+        ? '<span class="px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 text-[10px] font-bold">SINKHOLE</span>'
+        : ev.source === "kernel"
+        ? '<span class="px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/40 text-[10px] font-bold" title="Observed by the syscall trace, outside the detonated process">KERNEL</span>'
+        : "";
+      const evasion = ev.evasion
+        ? '<span class="px-2 py-0.5 rounded bg-orange-500/20 text-orange-300 border border-orange-500/50 text-[10px] font-bold" title="The Python instrumentation never reported this: the code went around it">EVASION</span>'
+        : "";
 
       const tokens = ev.canary_tokens_hit?.length
         ? `<div class="mt-2 flex flex-wrap gap-1.5">${ev.canary_tokens_hit.map((t) => `<span class="text-[10px] font-mono px-2 py-0.5 rounded bg-purple-950/70 border border-purple-500/40 text-purple-200">Canary: ${escapeHtml(t)}</span>`).join("")}</div>`
@@ -340,13 +390,15 @@ function renderSandboxTab(report) {
         <div class="rounded-xl border border-slate-800 bg-[#050810] p-4 font-mono text-xs space-y-1.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2">
-              ${tag}
+              ${tag}${origin}${evasion}
+              <span class="text-slate-400">${escapeHtml(ev.variant || "default")}</span>
               <span class="font-bold text-white">${escapeHtml(ev.event_type)}</span>
               <span class="text-cyan-400">${escapeHtml(ev.file_path || "<runtime>")}${ev.line ? ":" + ev.line : ""}</span>
             </div>
             <span class="text-slate-400">Target: <span class="text-red-300">${escapeHtml(ev.target)}</span></span>
           </div>
           <p class="text-slate-300 font-sans text-xs">${escapeHtml(ev.detail)}</p>
+          ${ev.source === "sinkhole" && ev.excerpt ? `<pre class="mt-2 p-2 bg-black/40 whitespace-pre-wrap break-all">${escapeHtml(ev.excerpt)}</pre>` : ""}
           ${tokens}
           ${stack}
         </div>
@@ -364,8 +416,10 @@ function renderFindingsTab(findings) {
     return;
   }
 
-  el.innerHTML = findings
-    .map((f) => {
+  el.innerHTML = findings.map(findingCard).join("");
+}
+
+function findingCard(f) {
       const decodedHtml = f.decoded_payload
         ? `<div class="mt-2.5 rounded-lg border border-amber-500/40 bg-amber-950/25 p-3">
              <div class="text-[10px] font-bold uppercase tracking-wider text-amber-300 mb-1">Decoded Obfuscated Payload</div>
@@ -384,6 +438,8 @@ function renderFindingsTab(findings) {
               ${severityBadge(f.severity)}
               <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300">${escapeHtml(f.layer)}</span>
               ${f.cwe ? `<span class="text-[10px] font-mono text-slate-500">${escapeHtml(f.cwe)}</span>` : ""}
+              ${(f.indicators || []).includes("confirmed-by-sandbox") ? `<span class="text-[10px] font-mono px-2 py-0.5 rounded border border-red-500/40 text-red-300">confirmed by sandbox</span>` : ""}
+              ${(f.indicators || []).includes("corroborates-existing") ? `<span class="text-[10px] font-mono px-2 py-0.5 rounded border border-slate-600 text-slate-400">also found by another layer (no extra penalty)</span>` : ""}
             </div>
             <span class="font-mono text-xs text-cyan-400">${escapeHtml(f.file_path)}${f.line ? ":" + f.line : ""}</span>
           </div>
@@ -393,14 +449,62 @@ function renderFindingsTab(findings) {
           ${decodedHtml}
         </div>
       `;
-    })
-    .join("");
+}
+
+const AI_STATUS = {
+  disabled: "disabled",
+  no_provider: "no API key",
+  completed: "completed",
+  incomplete: "no answer",
+  failed: "failed",
+};
+
+function renderAiTab(report, aiFindings) {
+  const el = document.getElementById("tab-ai");
+  const ai = report.ai_review || { status: "disabled" };
+  const statusCls = ai.status === "completed" ? "text-emerald-300 border-emerald-500/40" : "text-amber-300 border-amber-500/40";
+  const stat = (label, value) => `<div><span class="text-slate-500">${label}:</span> <span class="text-slate-200">${escapeHtml(String(value))}</span></div>`;
+  const header = `
+    <div class="rounded-xl bg-[#050810] border border-slate-800 p-3.5 space-y-2 text-xs font-mono">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-slate-400">AI reviewer:</span>
+        <span class="px-1.5 py-0.5 rounded border ${statusCls}">${escapeHtml(AI_STATUS[ai.status] || ai.status)}</span>
+        ${ai.provider ? `<span class="text-slate-400">${escapeHtml(ai.provider)} · ${escapeHtml(ai.model || "")}</span>` : ""}
+      </div>
+      ${ai.note ? `<div class="text-amber-300">${escapeHtml(ai.note)}</div>` : ""}
+      <div class="flex flex-wrap gap-x-5 gap-y-1">
+        ${stat("Steps", ai.steps || 0)}${stat("Tool calls", ai.tool_calls || 0)}
+        ${stat("Tokens in/out", `${ai.input_tokens || 0}/${ai.output_tokens || 0}`)}
+        ${stat("Accepted", ai.findings_accepted || 0)}${stat("Rejected", ai.findings_rejected || 0)}
+        ${stat("Confirmed by sandbox", (ai.confirmed_findings || []).length)}
+      </div>
+      ${(ai.detonation_requests || []).length
+        ? `<div><span class="text-slate-400">Extra sandbox targets requested:</span> ${ai.detonation_requests.map((p) => `<code class="px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300">${escapeHtml(p)}</code>`).join(" ")}</div>`
+        : ""}
+      <div class="text-[11px] text-slate-500 font-sans">The AI can only add findings, each backed by text verified in the file; it cannot clear or downgrade anything, and its penalty is capped at 30 points.</div>
+    </div>`;
+  const chain = ai.attack_chain
+    ? `<div class="rounded-xl border border-purple-500/30 bg-purple-950/20 p-4 space-y-1.5">
+         <div class="text-[10px] font-bold uppercase tracking-wider text-purple-300">Attack chain (AI-written summary of the verified evidence)</div>
+         <p class="text-xs text-slate-200 leading-relaxed">${escapeHtml(ai.attack_chain)}</p>
+       </div>`
+    : "";
+  const list = aiFindings.length
+    ? aiFindings.map(findingCard).join("")
+    : `<div class="rounded-xl border border-slate-800 bg-[#070b14] p-4 text-xs text-slate-400">${ai.status === "completed" ? "The AI reviewer reported nothing beyond the other layers." : "No AI findings."}</div>`;
+  const rejected = (ai.rejections || []).length
+    ? `<details class="rounded-xl border border-slate-800 bg-[#070b14] p-3 text-xs text-slate-400">
+         <summary class="cursor-pointer">Discarded AI claims (${ai.rejections.length})</summary>
+         <ul class="mt-2 space-y-1 font-mono">${ai.rejections.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul>
+       </details>`
+    : "";
+  el.innerHTML = header + chain + list + rejected;
 }
 
 function renderDepsTab(deps) {
   const el = document.getElementById("tab-deps");
   if (!deps.length) {
-    el.innerHTML = `<div class="text-sm text-slate-400">No dependency manifests (requirements.txt, pyproject.toml, package.json) found in this repository.</div>`;
+    el.innerHTML = `<div class="text-sm text-slate-400">No dependency manifests (requirements.txt, pyproject.toml, package.json) or lockfiles found in this repository.</div>`;
     return;
   }
 
@@ -412,16 +516,28 @@ function renderDepsTab(deps) {
           : d.risk === "warning"
           ? "bg-amber-500/20 text-amber-300 border-amber-500/40"
           : "bg-emerald-500/15 text-emerald-300 border-emerald-500/40";
-      const typo = d.typosquat_of
-        ? `<span class="text-red-300 font-semibold">Typosquat of <code>${escapeHtml(d.typosquat_of)}</code> (dist=${d.edit_distance})</span>`
-        : d.reasons?.length
-        ? `<span class="text-amber-300">${escapeHtml(d.reasons.join("; "))}</span>`
-        : `<span class="text-slate-500">Clean</span>`;
+      const notes = [];
+      if (d.typosquat_of) {
+        notes.push(`<span class="${d.risk === "malicious" ? "text-red-300 font-semibold" : "text-amber-300"}">Looks like <code>${escapeHtml(d.typosquat_of)}</code> (dist=${escapeHtml(String(d.edit_distance))})</span>`);
+      }
+      const reasons = (d.reasons || []).filter((r) => !r.startsWith("Possible typosquatting"));
+      if (reasons.length) notes.push(`<span class="text-amber-300">${escapeHtml(reasons.join("; "))}</span>`);
+      const vulns = d.vulnerabilities || [];
+      if (vulns.length) {
+        const shown = vulns.slice(0, 4).map((v) => `<code>${escapeHtml(v)}</code>`).join(", ");
+        notes.push(`<span class="text-orange-300">${vulns.length} known advisor${vulns.length === 1 ? "y" : "ies"}: ${shown}${vulns.length > 4 ? "…" : ""}</span>`);
+      }
+      const typo = notes.length ? notes.join("<br>") : `<span class="text-slate-500">Clean</span>`;
+      const installed =
+        d.version && d.version !== d.version_spec && d.version_spec !== "==" + d.version
+          ? ` <span class="text-slate-500">→ ${escapeHtml(d.version)}</span>`
+          : "";
+      const transitive = d.direct === false ? ` <span class="text-[10px] uppercase text-slate-500">transitive</span>` : "";
 
       return `
         <tr class="border-b border-slate-800/80 hover:bg-slate-800/30">
-          <td class="py-2.5 px-3 font-mono text-xs text-white">${escapeHtml(d.name)}</td>
-          <td class="py-2.5 px-3 font-mono text-xs text-slate-400">${escapeHtml(d.version_spec)}</td>
+          <td class="py-2.5 px-3 font-mono text-xs text-white">${escapeHtml(d.name)}${transitive}</td>
+          <td class="py-2.5 px-3 font-mono text-xs text-slate-400">${escapeHtml(d.version_spec)}${installed}</td>
           <td class="py-2.5 px-3 font-mono text-xs uppercase text-slate-400">${escapeHtml(d.ecosystem)}</td>
           <td class="py-2.5 px-3 font-mono text-xs text-cyan-400">${escapeHtml(d.source_file)}</td>
           <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded text-[10px] font-bold uppercase border ${riskCls}">${escapeHtml(d.risk)}</span></td>
